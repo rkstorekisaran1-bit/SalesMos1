@@ -1,0 +1,9 @@
+{
+  "name": "Chery Sales Admin - MOS Amplas",
+  "short_name": "Chery Admin",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f5f7",
+  "theme_color": "#111827",
+  "description": "Administrasi penjualan kendaraan PT Medan Oriental Stars | Amplas"
+}
