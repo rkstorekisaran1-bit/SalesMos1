@@ -448,7 +448,10 @@ async function renderFilledDocxInPrintWindow(matchedFile, doc) {
 <body>
   <div class="docx-toolbar">
     <span>${escapeHtml(doc?.template_name || "Dokumen")} — ${escapeHtml(doc?.applicant_name || "")}</span>
-    <button type="button" onclick="window.print()">Cetak / Simpan PDF</button>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <a id="docx-download-link" style="display:none;text-decoration:none;border-radius:6px;padding:7px 14px;font-weight:700;background:#334155;color:#fff;">Download Word (.docx)</a>
+      <button type="button" onclick="window.print()">Cetak / Simpan PDF</button>
+    </div>
   </div>
   <div id="docx-status">Memuat template dokumen asli...</div>
   <div id="docx-container"></div>
@@ -472,6 +475,13 @@ async function renderFilledDocxInPrintWindow(matchedFile, doc) {
     });
 
     const { renderAsync } = await import("docx-preview");
+    const dlLink = win.document.getElementById("docx-download-link");
+    if (dlLink) {
+      const docxUrl = win.URL.createObjectURL(docxBlob);
+      dlLink.href = docxUrl;
+      dlLink.download = `${(doc?.template_name || "Dokumen").replace(/[<>:"/\\|?*\x00-\x1F]/g, "_")}_${(doc?.applicant_name || "Customer").replace(/[<>:"/\\|?*\x00-\x1F]/g, "_")}.docx`;
+      dlLink.style.display = "inline-block";
+    }
     const container = win.document.getElementById("docx-container");
     const statusEl = win.document.getElementById("docx-status");
     if (container) {

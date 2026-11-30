@@ -585,13 +585,26 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
       }
 
       if (
-        (pathname === "/local-templates/upload" ||
-          pathname === "/local-templates/delete") &&
+        pathname === "/local-templates/delete" &&
         req.method === "POST"
       ) {
+        if (["sales", "sales_manager"].includes(ctx.profile.role)) {
+          sendJson(res, 403, {
+            error: "Sales dan SPV tidak memiliki izin menghapus template.",
+          });
+          return;
+        }
         sendJson(res, 400, {
           error:
-            "Upload/hapus template langsung hanya tersedia di mode lokal (npm run dev). Untuk Vercel, upload di lokal lalu push folder public/templates ke GitHub.",
+            "Hapus template langsung hanya tersedia di mode lokal (npm run dev). Untuk Vercel, hapus di lokal lalu push folder public/templates ke GitHub.",
+        });
+        return;
+      }
+
+      if (pathname === "/local-templates/upload" && req.method === "POST") {
+        sendJson(res, 400, {
+          error:
+            "Upload template langsung hanya tersedia di mode lokal (npm run dev). Untuk Vercel, upload di lokal lalu push folder public/templates ke GitHub.",
         });
         return;
       }

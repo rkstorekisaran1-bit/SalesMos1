@@ -89,7 +89,15 @@ export function formatIndonesianOcrText(text = "") {
     "MENGURUS",
     "RUMAH",
     "TANGGA",
+    "DSN",
+    "DUSUN",
+    "PASAR",
+    "MARINDAL",
+    "PATUMBAK",
   ];
+
+  // Pisahkan angka romawi yang menempel di akhir kata (mis. DSNIV -> DSN IV, MARINDALI -> MARINDAL I)
+  s = s.replace(/\b(DSN|DUSUN|BLOK|GG|PASAR|MARINDAL)(I{1,3}|IV|V|VI{0,3}|IX|X|\d+)\b/gi, "$1 $2");
 
   // Pisahkan titik setelah PT/CV/JL jika menempel dengan huruf berikutnya
   s = s.replace(/\b(PT|CV|UD|JL)\.(?=[A-Za-z])/gi, "$1. ");
@@ -279,22 +287,40 @@ export function parseKtpText(rawText = "") {
       const inlineAddr = cleanLineValue(line, /^alamat\b/i);
       if (inlineAddr) {
         addrLines.push(inlineAddr);
-        if (nextLine && !isLabelOnly(nextLine)) addrLines.push(nextLine);
+        if (
+          nextLine &&
+          !isLabelOnly(nextLine) &&
+          !/^(r[ti]\s*\/?\s*rw|rtrw|kel|desa|kec)/i.test(nextLine) &&
+          !/^\d{3}\s*\/\s*\d{3}$/.test(nextLine.trim())
+        ) {
+          addrLines.push(nextLine);
+        }
       } else {
         for (let j = i + 1; j < Math.min(lines.length, i + 4); j += 1) {
-          if (isLabelOnly(lines[j]) || /^r[ti]\/?rw$/i.test(lines[j])) break;
+          if (
+            isLabelOnly(lines[j]) ||
+            /^(r[ti]\s*\/?\s*rw|rtrw|kel|desa|kec)/i.test(lines[j]) ||
+            /^\d{3}\s*\/\s*\d{3}$/.test(lines[j].trim())
+          ) {
+            break;
+          }
           addrLines.push(lines[j].replace(/^[：:;\-.\s]+/, ""));
         }
       }
       data.address = formatIndonesianOcrText(addrLines.filter(Boolean).join(" ").trim());
     }
 
-    if (!data.rt_rw && /^r[ti]\s*\/?\s*rw\b/i.test(lower)) {
-      let val = cleanLineValue(line, /^r[ti]\s*\/?\s*rw\b/i);
+    if (!data.rt_rw && (/^(r[ti]\s*\/?\s*rw|rtrw|rt\.?rw)\b/i.test(lower) || /\b\d{3}\s*\/\s*\d{3}\b/.test(line))) {
+      let val = cleanLineValue(line, /^(r[ti]\s*\/?\s*rw|rtrw|rt\.?rw)\b/i);
       if (!val && nextLine && !isLabelOnly(nextLine) && /[\d\/-]/.test(nextLine)) {
         val = nextLine.replace(/^[：:;\s]+/, "");
       }
-      data.rt_rw = val || "-/-";
+      const pairMatch = (val || line).replace(/[Oo]/g, "0").match(/(\d{1,3}\s*\/\s*\d{1,3})/);
+      if (pairMatch) {
+        data.rt_rw = pairMatch[1].replace(/\s+/g, "");
+      } else if (val) {
+        data.rt_rw = val;
+      }
     }
 
     if (!data.kelurahan && /(kel\/?desa|kelurahan|desa)/i.test(lower)) {

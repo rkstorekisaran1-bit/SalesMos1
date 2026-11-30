@@ -18,6 +18,7 @@ import {
 import {
   buildParamsFromTags,
   deleteLocalTemplate,
+  downloadMosDocxFromOriginalTemplate,
   extractSpkSummary,
   fetchLocalTemplates,
   fetchMosTemplates,
@@ -43,6 +44,7 @@ export default function MosDocGeneratorPage({
   onGoToSettings,
 }) {
   const userId = profile?.id || session?.user?.id || "default";
+  const canDeleteTemplate = !["sales", "sales_manager"].includes(profile?.role);
 
   const [templateSource, setTemplateSource] = useState("local"); // "local" | "op"
   const [templates, setTemplates] = useState([]);
@@ -616,8 +618,8 @@ export default function MosDocGeneratorPage({
     return issues;
   }
 
-  async function handleSaveAndPdf(event) {
-    event.preventDefault();
+  async function handleSaveAndPdf(event, outputMode = "pdf") {
+    if (event?.preventDefault) event.preventDefault();
     if (!activeGenerator || saveLockRef.current || saving) return;
 
     setError("");
@@ -713,7 +715,11 @@ export default function MosDocGeneratorPage({
         `${savedDocs.length} dokumen untuk ${applicantName} berhasil disimpan.`
       );
       for (const saved of savedDocs) {
-        await openMosPdfPrintWindow(saved);
+        if (outputMode === "docx") {
+          await downloadMosDocxFromOriginalTemplate(saved);
+        } else {
+          await openMosPdfPrintWindow(saved);
+        }
       }
     } catch (err) {
       setError(err?.message || "Gagal menyimpan atau membuat PDF.");
@@ -1007,7 +1013,7 @@ export default function MosDocGeneratorPage({
                           <FileText size={14} />
                           Pilih
                         </button>
-                        {templateSource === "local" && (
+                        {templateSource === "local" && canDeleteTemplate && (
                           <button
                             type="button"
                             title="Hapus template"
@@ -1065,7 +1071,7 @@ export default function MosDocGeneratorPage({
                     <FileText size={14} />
                     Pilih Template
                   </button>
-                  {templateSource === "local" && (
+                  {templateSource === "local" && canDeleteTemplate && (
                     <button
                       type="button"
                       className="secondary"
@@ -1367,6 +1373,19 @@ export default function MosDocGeneratorPage({
                     : batchForms.length > 1
                     ? `Simpan & Buat Semua PDF (${batchForms.length})`
                     : "Simpan & Buat PDF"}
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={saving}
+                  onClick={() => handleSaveAndPdf(null, "docx")}
+                >
+                  <FileText size={16} />
+                  {saving
+                    ? "Menyimpan..."
+                    : batchForms.length > 1
+                    ? `Simpan & Download Semua Word (${batchForms.length})`
+                    : "Simpan & Download Word (.docx)"}
                 </button>
               </div>
             </form>
