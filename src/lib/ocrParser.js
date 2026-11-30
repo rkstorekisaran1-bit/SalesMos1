@@ -518,25 +518,30 @@ export async function runOcrScan(file, mode = "auto", onProgress) {
   }
 
   let rawText = "";
+  const isLocalHost =
+    typeof window !== "undefined" &&
+    /^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
 
-  // 1. Prioritaskan RapidOCR (Python ONNX) jika berjalan di server lokal
-  try {
-    if (typeof onProgress === "function") onProgress(25);
-    const base64 = await blobToBase64(file);
-    const res = await fetch("/api/ocr-ktp", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ base64 }),
-    });
-    if (res.ok) {
-      const json = await res.json();
-      if (json?.rawText) {
-        rawText = json.rawText;
-        if (typeof onProgress === "function") onProgress(100);
+  // 1. Di localhost, prioritaskan RapidOCR (Python ONNX) via server lokal
+  if (isLocalHost) {
+    try {
+      if (typeof onProgress === "function") onProgress(25);
+      const base64 = await blobToBase64(file);
+      const res = await fetch("/api/ocr-ktp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ base64 }),
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (json?.rawText) {
+          rawText = json.rawText;
+          if (typeof onProgress === "function") onProgress(100);
+        }
       }
+    } catch {
+      // Lanjut ke PaddleOCR ONNX di browser jika /api/ocr-ktp tidak tersedia
     }
-  } catch {
-    // Lanjut ke PaddleOCR ONNX di browser jika /api/ocr-ktp tidak tersedia
   }
 
   // 2. Jalankan PaddleOCR / ONNX langsung di browser user (gratis, pakai resource device user)

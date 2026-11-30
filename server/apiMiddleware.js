@@ -686,7 +686,12 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
 
       if (pathname === "/mos-documents" && req.method === "POST") {
         const body = await readJsonBody(req);
-        if (!body?.mos_template_id || !body?.template_name || !body?.applicant_name) {
+        const hasTemplateId =
+          body?.mos_template_id !== undefined &&
+          body?.mos_template_id !== null &&
+          body?.mos_template_id !== "" &&
+          Number.isFinite(Number(body.mos_template_id));
+        if (!hasTemplateId || !body?.template_name || !body?.applicant_name) {
           sendJson(res, 400, { error: "Data dokumen MOS tidak lengkap." });
           return;
         }
