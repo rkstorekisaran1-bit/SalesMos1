@@ -43,6 +43,27 @@ const TAG_LABELS = {
   leasing: { label: "Nama Leasing" },
   amount: { label: "Nominal (Rp)" },
   reason: { label: "Alasan" },
+  do_date: { label: "Tanggal DO", type: "date" },
+  do_no: { label: "No. DO" },
+  serial_no: { label: "No. Seri" },
+  plate_other: { label: "Plat Lainnya (Selain BK Hitam)" },
+  plate_choice: { label: "No. Pilihan (Acc Nomor)" },
+  due_date: { label: "Tanggal Jatuh Tempo Angsuran", type: "date" },
+  transfer_date: { label: "Tanggal Transfer", type: "date" },
+  receipt_date: { label: "Tanggal Kwitansi", type: "date" },
+  bank_name: { label: "Nama Bank" },
+  account_name: { label: "Nama Pemilik Rekening" },
+  account_no: { label: "No. Rekening" },
+  receiver_id_number: { label: "No. KTP Penerima Kuasa" },
+  plate_no: { label: "No. Polisi" },
+  expected_amount: { label: "Nominal Seharusnya (Rp)" },
+  amount_words: { label: "Nominal Terbilang" },
+  new_value: { label: "Perubahan Menjadi" },
+  otr_price: { label: "Harga OTR (Rp)" },
+  discount: { label: "Diskon (Rp)" },
+  net_price: { label: "Harga Jual / Net (Rp)" },
+  dp_amount: { label: "DP Pelunasan (Rp)" },
+  remaining_amount: { label: "Sisa Pelunasan Leasing (Rp)" },
 };
 
 export function buildParamsFromTags(tags = []) {
@@ -256,6 +277,11 @@ export function extractSpkSummary(headers = [], cells = []) {
 export function mapSpkToParams(headers = [], cells = [], params = [], fallbackSalesName = "") {
   const summary = extractSpkSummary(headers, cells);
   const todayIso = new Date().toISOString().slice(0, 10);
+  const addr = String(summary.address || "");
+  const kelMatch = addr.match(/Kel\/Desa\s*:\s*([^,\n]+)/i);
+  const kecMatch = addr.match(/Kecamatan\s*:\s*([^,\n]+)/i);
+  const parsedKelurahan = kelMatch ? kelMatch[1].trim() : "";
+  const parsedKecamatan = kecMatch ? kecMatch[1].trim() : "";
 
   const values = {};
   for (const field of params) {
@@ -267,12 +293,19 @@ export function mapSpkToParams(headers = [], cells = [], params = [], fallbackSa
     else if (id === "car_license_name" && summary.customerName && !val) val = summary.customerName;
     else if (id === "address" && summary.address) val = summary.address;
     else if (id === "car_license_address" && summary.address && !val) val = summary.address;
+    else if (id === "kelurahan" && parsedKelurahan && !val) val = parsedKelurahan;
+    else if (id === "kecamatan" && parsedKecamatan && !val) val = parsedKecamatan;
+    else if (id === "phone" && summary.phone && !val) val = summary.phone;
+    else if (id === "email" && summary.email && !val) val = summary.email;
+    else if ((id === "spk_no" || id === "do_no") && summary.spkNo && !val) val = summary.spkNo;
     else if (id === "id_number" && summary.nik) val = summary.nik;
     else if (id === "type" && summary.vehicleType) val = summary.vehicleType;
     else if (id === "color" && summary.color) val = summary.color;
     else if (id === "manufacture_year" && summary.year) val = summary.year;
     else if (id === "chassis_number" && summary.vin) val = summary.vin;
     else if (id === "engine_number" && summary.engineNo) val = summary.engineNo;
+    else if (id === "leasing" && summary.leasing && !val) val = summary.leasing;
+    else if (id === "documents_receiver_name" && summary.leasing && !val) val = summary.leasing;
     else if (id === "sales_person" && (summary.salesName || fallbackSalesName)) {
       val = summary.salesName || fallbackSalesName;
     }
@@ -386,33 +419,129 @@ function buildTemplateRenderData(doc) {
   };
 }
 
+async function renderFilledDocxInPrintWindow(matchedFile, doc) {
+  const win = window.open("", "_blank", "width=980,height=780");
+  if (!win) {
+    throw new Error("Popup diblokir browser. Izinkan popup untuk mencetak/menyimpan PDF.");
+  }
+
+  win.document.open();
+  win.document.write(`<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(doc?.template_name || "Dokumen")} - ${escapeHtml(doc?.applicant_name || "")}</title>
+  <style>
+    body { margin: 0; background: #f1f5f9; font-family: Arial, sans-serif; }
+    .docx-toolbar { position: sticky; top: 0; z-index: 20; display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 18px; background: #111827; color: #fff; font-size: 13px; }
+    .docx-toolbar button { border: 0; border-radius: 6px; padding: 7px 14px; font-weight: 700; cursor: pointer; background: #c9a45c; color: #111827; }
+    #docx-status { padding: 32px; text-align: center; color: #475569; font-size: 14px; }
+    #docx-container .docx-wrapper { background: #f1f5f9; padding: 16px; }
+    @media print {
+      body { background: #fff !important; }
+      .docx-toolbar, #docx-status { display: none !important; }
+      #docx-container .docx-wrapper { background: #fff !important; padding: 0 !important; }
+      #docx-container section.docx { box-shadow: none !important; margin: 0 auto !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="docx-toolbar">
+    <span>${escapeHtml(doc?.template_name || "Dokumen")} — ${escapeHtml(doc?.applicant_name || "")}</span>
+    <button type="button" onclick="window.print()">Cetak / Simpan PDF</button>
+  </div>
+  <div id="docx-status">Memuat template dokumen asli...</div>
+  <div id="docx-container"></div>
+</body>
+</html>`);
+  win.document.close();
+
+  try {
+    const response = await fetch(`/templates/${encodeURIComponent(matchedFile)}`);
+    if (!response.ok) {
+      throw new Error(`Gagal memuat file template "${matchedFile}" (${response.status}).`);
+    }
+
+    const arrayBuffer = await response.arrayBuffer();
+    const data = buildTemplateRenderData(doc);
+    const docxBlob = await generateDocxFromTemplate({
+      templateFile: arrayBuffer,
+      data,
+      fileName: `${doc?.template_name || "Dokumen"}_${doc?.applicant_name || "Customer"}`,
+      download: false,
+    });
+
+    const { renderAsync } = await import("docx-preview");
+    const container = win.document.getElementById("docx-container");
+    const statusEl = win.document.getElementById("docx-status");
+    if (container) {
+      await renderAsync(docxBlob, container, null, {
+        inWrapper: true,
+        hideWrapperOnPrint: true,
+        breakPages: true,
+        ignoreWidth: false,
+        ignoreHeight: false,
+      });
+    }
+    if (statusEl) statusEl.remove();
+    setTimeout(() => {
+      try {
+        win.focus();
+        win.print();
+      } catch {
+        // Ignore print trigger errors
+      }
+    }, 250);
+  } catch (err) {
+    const statusEl = win.document.getElementById("docx-status");
+    if (statusEl) {
+      statusEl.textContent = err?.message || "Gagal merender template DOCX.";
+      statusEl.style.color = "#b91c1c";
+    }
+    throw err;
+  }
+}
+
 export async function openMosPdfPrintWindow(doc) {
   const matchedFile =
     doc?.local_file_name ||
     doc?.form_values?._local_file_name ||
     findTemplateFileByName(doc?.template_name);
-  if (matchedFile) {
-    const res = await fetch("/api/docx-to-pdf", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        templateFileName: matchedFile,
-        data: buildTemplateRenderData(doc),
-      }),
-    });
+  const isLocalHost =
+    typeof window !== "undefined" &&
+    /^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
 
-    if (res.ok) {
-      const pdfBlob = await res.blob();
-      const pdfUrl = URL.createObjectURL(pdfBlob);
-      const win = window.open(pdfUrl, "_blank");
-      if (!win) {
-        const a = document.createElement("a");
-        a.href = pdfUrl;
-        a.download = `${doc?.template_name || "Dokumen"}_${doc?.applicant_name || "Customer"}.pdf`;
-        a.click();
+  if (matchedFile && isLocalHost) {
+    try {
+      const res = await fetch("/api/docx-to-pdf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          templateFileName: matchedFile,
+          data: buildTemplateRenderData(doc),
+        }),
+      });
+
+      if (res.ok) {
+        const pdfBlob = await res.blob();
+        const pdfUrl = URL.createObjectURL(pdfBlob);
+        const win = window.open(pdfUrl, "_blank");
+        if (!win) {
+          const a = document.createElement("a");
+          a.href = pdfUrl;
+          a.download = `${doc?.template_name || "Dokumen"}_${doc?.applicant_name || "Customer"}.pdf`;
+          a.click();
+        }
+        return;
       }
-      return;
+    } catch {
+      // Lanjut ke render docx-preview di browser
     }
+  }
+
+  if (matchedFile) {
+    await renderFilledDocxInPrintWindow(matchedFile, doc);
+    return;
   }
 
   const fields = Array.isArray(doc.form_fields) ? doc.form_fields : [];
@@ -510,7 +639,10 @@ function formatIndoDate(value) {
 }
 
 export async function downloadMosDocxFromOriginalTemplate(doc) {
-  const matchedFile = findTemplateFileByName(doc?.template_name);
+  const matchedFile =
+    doc?.local_file_name ||
+    doc?.form_values?._local_file_name ||
+    findTemplateFileByName(doc?.template_name);
   if (!matchedFile) {
     throw new Error(`Template DOCX ori untuk "${doc?.template_name}" belum tersedia.`);
   }

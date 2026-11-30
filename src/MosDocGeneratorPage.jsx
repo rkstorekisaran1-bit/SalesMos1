@@ -55,9 +55,13 @@ export default function MosDocGeneratorPage({
   const [loadingList, setLoadingList] = useState(false);
 
   const [activeGenerator, setActiveGenerator] = useState(null);
+  const [batchForms, setBatchForms] = useState([]);
+  const [activeFormIndex, setActiveFormIndex] = useState(0);
+  const [selectedTemplateFiles, setSelectedTemplateFiles] = useState([]);
   const [loadingForm, setLoadingForm] = useState(false);
   const [formValues, setFormValues] = useState({});
   const [saving, setSaving] = useState(false);
+  const saveLockRef = useRef(false);
 
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -250,27 +254,35 @@ export default function MosDocGeneratorPage({
     }
   }
 
-  function handleSelectLocalTemplate(item) {
-    setError("");
-    setNotice("");
-    setSidePreview(null);
-    setOcrWarnings([]);
-    const params = buildParamsFromTags(item.tags);
-    const initData = {
-      id: 0,
-      local_file_name: item.fileName,
-      template: item.name,
-      params,
-    };
-    setActiveGenerator(initData);
-    applySpkToCurrentForm(selectedSpk, params);
-    setTimeout(() => {
-      formPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-    }, 100);
-  }
+  const SHARED_SYNC_FIELDS = new Set([
+    "name",
+    "id_number",
+    "address",
+    "car_license_name",
+    "car_license_address",
+    "car_license_district",
+    "kelurahan",
+    "kecamatan",
+    "provinsi",
+    "phone",
+    "email",
+    "type",
+    "color",
+    "manufacture_year",
+    "chassis_number",
+    "engine_number",
+    "spk_no",
+    "do_no",
+    "do_date",
+    "city",
+    "today",
+    "sales_person",
+    "leasing",
+    "documents_receiver_name",
+    "documents_receiver_address",
+  ]);
 
-  function applySpkToCurrentForm(spkRow, params = activeGenerator?.params) {
-    if (!params?.length) return;
+  function buildMappedValues(params, spkRow = selectedSpk) {
     const mapped = mapSpkToParams(
       spkHeaders,
       spkRow?.cells || [],
@@ -280,7 +292,110 @@ export default function MosDocGeneratorPage({
     if ("city" in mapped && !mapped.city) {
       mapped.city = getSavedDefaultCity(userId);
     }
+    return mapped;
+  }
+
+  function handleSelectLocalTemplate(item) {
+    setError("");
+    setNotice("");
+    setSidePreview(null);
+    setOcrWarnings([]);
+    const params = buildParamsFromTags(item.tags);
+    const values = buildMappedValues(params);
+    const entry = {
+      id: 0,
+      local_file_name: item.fileName,
+      template: item.name,
+      params,
+      values,
+    };
+    setBatchForms([entry]);
+    setActiveFormIndex(0);
+    setActiveGenerator(entry);
+    setFormValues(values);
+    setTimeout(() => {
+      formPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 100);
+  }
+
+  function toggleTemplateSelection(fileName) {
+    setSelectedTemplateFiles((prev) =>
+      prev.includes(fileName)
+        ? prev.filter((f) => f !== fileName)
+        : [...prev, fileName]
+    );
+  }
+
+  function handleOpenSelectedBatch() {
+    const chosen = localTemplates.filter((t) =>
+      selectedTemplateFiles.includes(t.fileName)
+    );
+    if (chosen.length === 0) return;
+    setError("");
+    setNotice("");
+    setSidePreview(null);
+    setOcrWarnings([]);
+    const entries = chosen.map((item) => {
+      const params = buildParamsFromTags(item.tags);
+      return {
+        id: 0,
+        local_file_name: item.fileName,
+        template: item.name,
+        params,
+        values: buildMappedValues(params),
+      };
+    });
+    setBatchForms(entries);
+    setActiveFormIndex(0);
+    setActiveGenerator(entries[0]);
+    setFormValues(entries[0].values);
+    setTimeout(() => {
+      formPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 100);
+  }
+
+  function switchBatchForm(nextIdx) {
+    if (nextIdx < 0 || nextIdx >= batchForms.length) return;
+    const syncedForms = batchForms.map((item, idx) =>
+      idx === activeFormIndex ? { ...item, values: formValues } : item
+    );
+    setBatchForms(syncedForms);
+    setActiveFormIndex(nextIdx);
+    setActiveGenerator(syncedForms[nextIdx]);
+    setFormValues(syncedForms[nextIdx].values || {});
+  }
+
+  function updateFormField(fieldId, nextVal) {
+    setFormValues((prev) => ({
+      ...prev,
+      [fieldId]: nextVal,
+    }));
+    setBatchForms((prev) =>
+      prev.map((item, idx) => {
+        const hasField = item.params.some((p) => p.id === fieldId);
+        if (idx === activeFormIndex) {
+          return { ...item, values: { ...item.values, [fieldId]: nextVal } };
+        }
+        if (SHARED_SYNC_FIELDS.has(fieldId) && hasField) {
+          return { ...item, values: { ...item.values, [fieldId]: nextVal } };
+        }
+        return item;
+      })
+    );
+  }
+
+  function applySpkToCurrentForm(spkRow, params = activeGenerator?.params) {
+    if (!params?.length) return;
+    const mapped = buildMappedValues(params, spkRow);
     setFormValues(mapped);
+    if (batchForms.length > 0) {
+      setBatchForms((prev) =>
+        prev.map((item) => ({
+          ...item,
+          values: buildMappedValues(item.params, spkRow),
+        }))
+      );
+    }
   }
 
   async function handleSelectTemplate(item) {
@@ -321,11 +436,18 @@ export default function MosDocGeneratorPage({
       const docLabel = detectedType === "npwp" ? "NPWP" : "KTP";
       window.alert(`Dokumen terdeteksi sebagai ${docLabel}.`);
 
-      const paramMap = new Map(activeGenerator.params.map((p) => [p.id, p.label || p.id]));
+      const paramMap = new Map();
+      const targetForms = batchForms.length > 0 ? batchForms : [activeGenerator];
+      for (const f of targetForms) {
+        for (const p of f?.params || []) {
+          if (!paramMap.has(p.id)) paramMap.set(p.id, p.label || p.id);
+        }
+      }
       const candidateFields = [];
 
       const pushCandidate = (id, ocrVal) => {
         if (!paramMap.has(id)) return;
+        if (candidateFields.some((c) => c.id === id)) return;
         candidateFields.push({
           id,
           label: paramMap.get(id),
@@ -346,17 +468,28 @@ export default function MosDocGeneratorPage({
           pushCandidate("name", data.name || data.company);
           pushCandidate("company", data.company);
           pushCandidate("address", data.address);
+          if (!formValues.car_license_address) {
+            pushCandidate("car_license_address", data.address);
+          }
         }
       } else {
         if (targetRole === "stnk") {
           pushCandidate("car_license_name", data.name);
           pushCandidate("car_license_address", data.address);
           pushCandidate("car_license_district", data.car_license_district);
+          pushCandidate("kelurahan", data.kelurahan);
+          pushCandidate("kecamatan", data.kecamatan);
           pushCandidate("id_number", data.id_number);
         } else {
           pushCandidate("id_number", data.id_number);
           pushCandidate("name", data.name);
           pushCandidate("address", data.address);
+          if (!formValues.car_license_name) {
+            pushCandidate("car_license_name", data.name);
+          }
+          if (!formValues.car_license_address) {
+            pushCandidate("car_license_address", data.address);
+          }
           pushCandidate("birth_place", data.birth_place);
           pushCandidate("birth_date", data.birth_date);
           pushCandidate("occupation", data.occupation);
@@ -383,16 +516,27 @@ export default function MosDocGeneratorPage({
 
   function applyOcrPreviewToForm() {
     if (!ocrPreview) return;
-    setFormValues((prev) => {
-      const next = { ...prev };
-      for (const item of ocrPreview.items) {
-        if (item.apply && item.ocrVal.trim()) {
-          next[item.id] = item.ocrVal.trim();
-        }
+    const updates = {};
+    for (const item of ocrPreview.items) {
+      if (item.apply && item.ocrVal.trim()) {
+        updates[item.id] = item.ocrVal.trim();
       }
-      return next;
-    });
-    setNotice("Hasil koreksi OCR diterapkan ke form. Pastikan semua kolom sudah sesuai sebelum simpan.");
+    }
+    setFormValues((prev) => ({ ...prev, ...updates }));
+    if (batchForms.length > 0) {
+      setBatchForms((prev) =>
+        prev.map((form) => {
+          const nextVals = { ...form.values };
+          for (const [k, v] of Object.entries(updates)) {
+            if (form.params.some((p) => p.id === k)) {
+              nextVals[k] = v;
+            }
+          }
+          return { ...form, values: nextVals };
+        })
+      );
+    }
+    setNotice("Hasil koreksi OCR diterapkan ke seluruh form terkait. Pastikan semua kolom sudah sesuai sebelum simpan.");
     setOcrPreview(null);
   }
 
@@ -443,16 +587,16 @@ export default function MosDocGeneratorPage({
     "today",
   ]);
 
-  function validateFormBeforeSave() {
-    if (!activeGenerator) return [];
+  function validateFormFor(gen, vals) {
+    if (!gen) return [];
     const issues = [];
-    const fieldMap = new Map(activeGenerator.params.map((p) => [p.id, p]));
+    const fieldMap = new Map((gen.params || []).map((p) => [p.id, p]));
 
     for (const reqId of REQUIRED_FIELD_IDS) {
       if (!fieldMap.has(reqId)) continue;
       const fieldMeta = fieldMap.get(reqId);
       const label = fieldMeta?.label || reqId;
-      const rawVal = String(formValues[reqId] ?? "").trim();
+      const rawVal = String(vals?.[reqId] ?? "").trim();
 
       if (reqId === "id_number") {
         const nik = rawVal.replace(/\D/g, "");
@@ -474,75 +618,107 @@ export default function MosDocGeneratorPage({
 
   async function handleSaveAndPdf(event) {
     event.preventDefault();
-    if (!activeGenerator) return;
+    if (!activeGenerator || saveLockRef.current || saving) return;
 
     setError("");
     setNotice("");
 
-    const validationIssues = validateFormBeforeSave();
-    if (validationIssues.length > 0) {
-      setError("Validasi data gagal:\n• " + validationIssues.join(" • "));
-      return;
+    const formsToProcess = (
+      batchForms.length > 0
+        ? batchForms.map((item, idx) =>
+            idx === activeFormIndex ? { ...item, values: formValues } : item
+          )
+        : [{ ...activeGenerator, values: formValues }]
+    );
+
+    for (let i = 0; i < formsToProcess.length; i += 1) {
+      const f = formsToProcess[i];
+      const issues = validateFormFor(f, f.values);
+      if (issues.length > 0) {
+        if (batchForms.length > 1 && i !== activeFormIndex) {
+          switchBatchForm(i);
+        }
+        setError(
+          `Validasi "${f.template}" (Form ${i + 1}) gagal:\n• ` +
+            issues.join(" • ")
+        );
+        return;
+      }
     }
 
+    const firstValues = formsToProcess[0]?.values || formValues;
     const applicantName =
-      formValues.name ||
-      formValues.car_license_name ||
+      firstValues.name ||
+      firstValues.car_license_name ||
       selectedSpkSummary?.customerName ||
       "Tanpa Nama";
 
+    const docNames = formsToProcess.map((f, i) => `${i + 1}. ${f.template}`).join("\n");
     const confirmed = window.confirm(
-      `Sudah pastikan data benar semua ya?\n\nTemplate: ${activeGenerator.template}\nPemohon: ${applicantName}${
-        formValues.id_number ? `\nNo. KTP: ${formValues.id_number}` : ""
+      `Sudah pastikan semua data benar ya?\n\nDokumen (${formsToProcess.length}):\n${docNames}\n\nPemohon: ${applicantName}${
+        firstValues.id_number ? `\nNo. KTP: ${firstValues.id_number}` : ""
       }`
     );
     if (!confirmed) return;
 
+    saveLockRef.current = true;
     setSaving(true);
 
     try {
+      const savedDocs = [];
+      for (const f of formsToProcess) {
+        const vals = f.values || {};
+        const docApplicant =
+          vals.name ||
+          vals.car_license_name ||
+          applicantName;
+        const vehicleInfo = [
+          vals.type || selectedSpkSummary?.vehicleType,
+          vals.color || selectedSpkSummary?.color,
+          vals.chassis_number || selectedSpkSummary?.vin,
+        ]
+          .filter(Boolean)
+          .join(" · ");
 
-      const vehicleInfo = [
-        formValues.type || selectedSpkSummary?.vehicleType,
-        formValues.color || selectedSpkSummary?.color,
-        formValues.chassis_number || selectedSpkSummary?.vin,
-      ]
-        .filter(Boolean)
-        .join(" · ");
+        const docPayload = {
+          mos_template_id: f.id || 0,
+          local_file_name: f.local_file_name || null,
+          template_name: f.template,
+          applicant_name: docApplicant,
+          spk_no: selectedSpkSummary?.spkNo || null,
+          vehicle_info: vehicleInfo || null,
+          sales_name: vals.sales_person || profile?.full_name || null,
+          form_values: vals,
+          form_fields: f.params,
+        };
 
-      const docPayload = {
-        mos_template_id: activeGenerator.id || 0,
-        local_file_name: activeGenerator.local_file_name || null,
-        template_name: activeGenerator.template,
-        applicant_name: applicantName,
-        spk_no: selectedSpkSummary?.spkNo || null,
-        vehicle_info: vehicleInfo || null,
-        sales_name: formValues.sales_person || profile?.full_name || null,
-        form_values: formValues,
-        form_fields: activeGenerator.params,
-      };
+        const saved = await saveGeneratedMosDoc(docPayload, {
+          userId: session?.user?.id,
+        });
 
-      const saved = await saveGeneratedMosDoc(docPayload, {
-        userId: session?.user?.id,
-      });
+        await logSalesActivity({
+          userId: profile?.id || session?.user?.id,
+          userName: profile?.full_name || vals.sales_person,
+          spvId: profile?.reports_to || null,
+          action: "generate_doc",
+          templateName: f.template,
+          applicantName: docApplicant,
+          spkNo: selectedSpkSummary?.spkNo || null,
+        });
 
-      await logSalesActivity({
-        userId: profile?.id || session?.user?.id,
-        userName: profile?.full_name || formValues.sales_person,
-        spvId: profile?.reports_to || null,
-        action: "generate_doc",
-        templateName: activeGenerator.template,
-        applicantName,
-        spkNo: selectedSpkSummary?.spkNo || null,
-      });
+        savedDocs.push(saved);
+      }
 
       setNotice(
-        `Dokumen "${activeGenerator.template}" untuk ${applicantName} berhasil disimpan.`
+        `${savedDocs.length} dokumen untuk ${applicantName} berhasil disimpan.`
       );
-      await openMosPdfPrintWindow(saved);
+      for (const saved of savedDocs) {
+        await openMosPdfPrintWindow(saved);
+      }
     } catch (err) {
       setError(err?.message || "Gagal menyimpan atau membuat PDF.");
     } finally {
+      saveLockRef.current = false;
       setSaving(false);
     }
   }
@@ -741,18 +917,71 @@ export default function MosDocGeneratorPage({
             </button>
           </form>
 
+          {selectedTemplateFiles.length > 0 && (
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+                padding: "10px 12px",
+                marginBottom: 12,
+                background: "#f8f5ee",
+                border: "1px solid #e7dcc4",
+                borderRadius: 9,
+              }}
+            >
+              <span style={{ fontSize: 12, fontWeight: 700, color: "#6d5224" }}>
+                {selectedTemplateFiles.length} template dipilih untuk dibuat sekaligus
+              </span>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  type="button"
+                  className="secondary"
+                  style={{ padding: "7px 10px", fontSize: 11 }}
+                  onClick={() => setSelectedTemplateFiles([])}
+                >
+                  Reset Pilihan
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  style={{ padding: "7px 12px", fontSize: 11 }}
+                  onClick={handleOpenSelectedBatch}
+                >
+                  <FileText size={14} />
+                  Isi & Buat Terpilih ({selectedTemplateFiles.length})
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="tablewrap desktop-only">
             <table className="fit-table">
               <thead>
                 <tr>
+                  <th style={{ width: 36 }}></th>
                   <th style={{ width: 44 }}>No</th>
                   <th>Nama Template</th>
                   <th style={{ width: templateSource === "local" ? 130 : 90 }}>Aksi</th>
                 </tr>
               </thead>
               <tbody>
-                {displayedTemplates.map((item) => (
+                {displayedTemplates.map((item) => {
+                  const checked = selectedTemplateFiles.includes(item.fileName);
+                  return (
                   <tr key={item.fileName || `${item.id}-${item.no}`}>
+                    <td>
+                      {templateSource === "local" && (
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleTemplateSelection(item.fileName)}
+                          aria-label={`Pilih ${item.name}`}
+                        />
+                      )}
+                    </td>
                     <td>{item.no}</td>
                     <td className="wrap-cell">
                       <b>{item.name}</b>
@@ -790,23 +1019,36 @@ export default function MosDocGeneratorPage({
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
 
           <div className="mobile-only mobile-card-list">
-            {displayedTemplates.map((item) => (
+            {displayedTemplates.map((item) => {
+              const checked = selectedTemplateFiles.includes(item.fileName);
+              return (
               <div className="mobile-card" key={item.fileName || `${item.id}-${item.no}`}>
                 <div className="mobile-card-top">
-                  <div>
-                    <b>{item.name}</b>
-                    <small>
-                      No. {item.no} ·{" "}
-                      {templateSource === "local"
-                        ? `${item.tags?.length || 0} placeholder`
-                        : `Template ID: ${item.id}`}
-                    </small>
+                  <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+                    {templateSource === "local" && (
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleTemplateSelection(item.fileName)}
+                        style={{ marginTop: 3 }}
+                      />
+                    )}
+                    <div>
+                      <b>{item.name}</b>
+                      <small>
+                        No. {item.no} ·{" "}
+                        {templateSource === "local"
+                          ? `${item.tags?.length || 0} placeholder`
+                          : `Template ID: ${item.id}`}
+                      </small>
+                    </div>
                   </div>
                 </div>
                 <div className="mobile-card-actions">
@@ -835,7 +1077,8 @@ export default function MosDocGeneratorPage({
                   )}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
 
           {!displayedTemplates.length && (
@@ -897,6 +1140,52 @@ export default function MosDocGeneratorPage({
 
           {!loadingForm && activeGenerator && (
             <form onSubmit={handleSaveAndPdf}>
+              {batchForms.length > 1 && (
+                <div
+                  style={{
+                    background: "#f8fafc",
+                    border: "1px solid #cbd5e1",
+                    borderRadius: 10,
+                    padding: 12,
+                    marginBottom: 14,
+                  }}
+                >
+                  <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 8, color: "#1e293b" }}>
+                    Cek Form Dokumen ({activeFormIndex + 1} / {batchForms.length}) — klik tab untuk memeriksa form lain
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    {batchForms.map((item, idx) => {
+                      const vals = idx === activeFormIndex ? formValues : item.values;
+                      const issues = validateFormFor(item, vals);
+                      const isActive = idx === activeFormIndex;
+                      return (
+                        <button
+                          key={item.local_file_name || idx}
+                          type="button"
+                          className={isActive ? "primary" : "secondary"}
+                          style={{ padding: "7px 11px", fontSize: 11 }}
+                          onClick={() => switchBatchForm(idx)}
+                        >
+                          <span>{idx + 1}. {item.template}</span>
+                          <span
+                            style={{
+                              marginLeft: 6,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              fontSize: 10,
+                              background: issues.length === 0 ? "#dcfce7" : "#fef3c7",
+                              color: issues.length === 0 ? "#166534" : "#92400e",
+                            }}
+                          >
+                            {issues.length === 0 ? "Siap" : `${issues.length} wajib`}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <div
                 style={{
                   background: "#f8fafc",
@@ -1057,10 +1346,7 @@ export default function MosDocGeneratorPage({
                           const nextVal = isNikField
                             ? e.target.value.replace(/\D/g, "").slice(0, 16)
                             : e.target.value;
-                          setFormValues((prev) => ({
-                            ...prev,
-                            [field.id]: nextVal,
-                          }));
+                          updateFormField(field.id, nextVal);
                         }}
                         placeholder={
                           isNikField
@@ -1076,7 +1362,11 @@ export default function MosDocGeneratorPage({
               <div className="btn-row">
                 <button type="submit" className="primary" disabled={saving}>
                   <Printer size={16} />
-                  {saving ? "Menyimpan..." : "Simpan & Buat PDF"}
+                  {saving
+                    ? "Menyimpan..."
+                    : batchForms.length > 1
+                    ? `Simpan & Buat Semua PDF (${batchForms.length})`
+                    : "Simpan & Buat PDF"}
                 </button>
               </div>
             </form>

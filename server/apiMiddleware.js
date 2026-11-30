@@ -393,6 +393,7 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
   if (
     typeof next === "function" &&
     (pathname === "/docx-to-pdf" ||
+      pathname === "/ocr-ktp" ||
       pathname === "/ocr" ||
       pathname === "/local-templates" ||
       pathname.startsWith("/local-templates/"))
@@ -500,6 +501,47 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
       // Semua route di bawah wajib terautentikasi
       const ctx = await requireAuth(req, res, config);
       if (!ctx) return;
+
+      // --- RAPID OCR PROXY (untuk Vercel -> RapidOCR service eksternal gratis) ---
+      if (pathname === "/ocr-ktp" && req.method === "POST") {
+        const rapidUrl = String(
+          env.RAPID_OCR_URL || process.env.RAPID_OCR_URL || ""
+        )
+          .trim()
+          .replace(/\/+$/, "");
+
+        if (!rapidUrl) {
+          sendJson(res, 200, { available: false, lines: [], rawText: "" });
+          return;
+        }
+
+        const body = await readJsonBody(req, 10 * 1024 * 1024);
+        const rapidSecret = String(
+          env.RAPID_OCR_SECRET || process.env.RAPID_OCR_SECRET || ""
+        ).trim();
+
+        const upstream = await fetch(`${rapidUrl}/ocr`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(rapidSecret ? { "X-OCR-Secret": rapidSecret } : {}),
+          },
+          body: JSON.stringify({ base64: String(body?.base64 || "") }),
+        });
+
+        if (!upstream.ok) {
+          sendJson(res, 200, { available: false, lines: [], rawText: "" });
+          return;
+        }
+
+        const data = await upstream.json();
+        sendJson(res, 200, {
+          available: true,
+          lines: Array.isArray(data?.lines) ? data.lines : [],
+          rawText: String(data?.rawText || ""),
+        });
+        return;
+      }
 
       // --- LOCAL TEMPLATES (untuk Vercel & list template) ---
       if (pathname === "/local-templates" && req.method === "GET") {
