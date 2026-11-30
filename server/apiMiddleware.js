@@ -1,3 +1,7 @@
+import fs from "node:fs";
+import path from "node:path";
+import PizZip from "pizzip";
+import Docxtemplater from "docxtemplater";
 import { createClient } from "@supabase/supabase-js";
 
 const VALID_ROLES = new Set([
@@ -40,21 +44,40 @@ function sendJson(res, statusCode, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function checkRateLimit(req, bucketName, maxRequests, windowMs = 60_000) {
+function checkRateLimit(req, res, bucketName, maxRequests, windowMs = 60_000) {
   const ip =
     String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() ||
     req.socket?.remoteAddress ||
     "unknown";
   const key = `${bucketName}:${ip}`;
   const now = Date.now();
+
+  // Bersihkan bucket lama agar memori tetap ringan
+  if (rateBuckets.size > 1000) {
+    for (const [k, list] of rateBuckets.entries()) {
+      const fresh = list.filter((ts) => now - ts < windowMs);
+      if (fresh.length === 0) rateBuckets.delete(k);
+      else rateBuckets.set(k, fresh);
+    }
+  }
+
   const timestamps = (rateBuckets.get(key) || []).filter(
     (ts) => now - ts < windowMs
   );
+
+  res.setHeader("X-RateLimit-Limit", String(maxRequests));
+
   if (timestamps.length >= maxRequests) {
+    const oldest = timestamps[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000));
+    res.setHeader("X-RateLimit-Remaining", "0");
+    res.setHeader("Retry-After", String(retryAfterSec));
     return false;
   }
+
   timestamps.push(now);
   rateBuckets.set(key, timestamps);
+  res.setHeader("X-RateLimit-Remaining", String(Math.max(0, maxRequests - timestamps.length)));
   return true;
 }
 
@@ -314,26 +337,51 @@ async function upsertRelated(supabase, table, customerId, values, allowedKeys) {
 }
 
 function resolveConfig(env = {}) {
-  const supabaseUrl =
+  const supabaseUrl = String(
     env.SUPABASE_URL ||
-    process.env.SUPABASE_URL ||
-    env.VITE_SUPABASE_URL ||
-    process.env.VITE_SUPABASE_URL ||
-    "";
-  const supabaseKey =
+      process.env.SUPABASE_URL ||
+      env.VITE_SUPABASE_URL ||
+      process.env.VITE_SUPABASE_URL ||
+      ""
+  ).trim();
+  const supabaseKey = String(
     env.SUPABASE_PUBLISHABLE_KEY ||
-    env.SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_PUBLISHABLE_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    "";
+      env.SUPABASE_ANON_KEY ||
+      env.SUPABASE_KEY ||
+      process.env.SUPABASE_PUBLISHABLE_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_KEY ||
+      env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      ""
+  ).trim();
 
   return {
     url: supabaseUrl,
     key: supabaseKey,
     configured: Boolean(supabaseUrl && supabaseKey),
   };
+}
+
+function extractDocxTags(buffer) {
+  try {
+    const zip = new PizZip(buffer);
+    const doc = new Docxtemplater(zip, {
+      paragraphLoop: true,
+      linebreaks: true,
+      delimiters: { start: "{", end: "}" },
+    });
+    const fullText = doc.getFullText() || "";
+    const matches = fullText.match(/\{([a-zA-Z0-9_.\s-]+)\}/g) || [];
+    const seen = new Set();
+    for (const m of matches) {
+      const key = m.slice(1, -1).trim();
+      if (key) seen.add(key);
+    }
+    return Array.from(seen);
+  } catch {
+    return [];
+  }
 }
 
 export async function handleApiRequest(req, res, env = {}, next = null) {
@@ -354,14 +402,21 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
   }
 
   const isLogin = pathname === "/auth/login";
-  if (!checkRateLimit(req, isLogin ? "login" : "api", isLogin ? 15 : 120)) {
+  if (!checkRateLimit(req, res, isLogin ? "login" : "api", isLogin ? 15 : 120)) {
     sendJson(res, 429, { error: "Terlalu banyak permintaan. Coba lagi sebentar." });
     return;
   }
 
   if (!config.configured) {
     if (pathname === "/auth/session" && req.method === "GET") {
-      sendJson(res, 200, { authenticated: false, cloudConfigured: false });
+      sendJson(res, 200, {
+        authenticated: false,
+        cloudConfigured: false,
+        missingEnv: [
+          !config.url ? "SUPABASE_URL" : null,
+          !config.key ? "SUPABASE_PUBLISHABLE_KEY" : null,
+        ].filter(Boolean),
+      });
       return;
     }
     sendJson(res, 503, { error: "Layanan backend belum dikonfigurasi." });
@@ -445,6 +500,59 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
       // Semua route di bawah wajib terautentikasi
       const ctx = await requireAuth(req, res, config);
       if (!ctx) return;
+
+      // --- LOCAL TEMPLATES (untuk Vercel & list template) ---
+      if (pathname === "/local-templates" && req.method === "GET") {
+        const publicDir = path.join(process.cwd(), "public", "templates");
+        const rootDir = path.join(process.cwd(), "templates");
+        const targetDir = fs.existsSync(publicDir)
+          ? publicDir
+          : fs.existsSync(rootDir)
+            ? rootDir
+            : null;
+
+        if (!targetDir) {
+          sendJson(res, 200, { items: [] });
+          return;
+        }
+
+        const files = fs
+          .readdirSync(targetDir)
+          .filter((f) => f.toLowerCase().endsWith(".docx"));
+
+        const items = files.map((fileName, idx) => {
+          const fullPath = path.join(targetDir, fileName);
+          let tags = [];
+          try {
+            tags = extractDocxTags(fs.readFileSync(fullPath));
+          } catch {
+            tags = [];
+          }
+          const stat = fs.statSync(fullPath);
+          return {
+            no: String(idx + 1),
+            fileName,
+            name: fileName.replace(/\.docx$/i, ""),
+            tags,
+            size: stat.size,
+          };
+        });
+
+        sendJson(res, 200, { items });
+        return;
+      }
+
+      if (
+        (pathname === "/local-templates/upload" ||
+          pathname === "/local-templates/delete") &&
+        req.method === "POST"
+      ) {
+        sendJson(res, 400, {
+          error:
+            "Upload/hapus template langsung hanya tersedia di mode lokal (npm run dev). Untuk Vercel, upload di lokal lalu push folder public/templates ke GitHub.",
+        });
+        return;
+      }
 
       // --- CUSTOMERS ---
       if (pathname === "/customers" && req.method === "GET") {

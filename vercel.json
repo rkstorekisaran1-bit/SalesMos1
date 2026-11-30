@@ -1,4 +1,9 @@
 {
+  "functions": {
+    "api/index.js": {
+      "includeFiles": "public/templates/**"
+    }
+  },
   "rewrites": [
     {
       "source": "/api/(.*)",
