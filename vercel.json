@@ -6,11 +6,15 @@
   },
   "rewrites": [
     {
+      "source": "/mos-proxy/(.*)",
+      "destination": "/api/mos-proxy?route=$1"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/index?route=$1"
     },
     {
-      "source": "/((?!api/).*)",
+      "source": "/((?!api/|mos-proxy/).*)",
       "destination": "/index.html"
     }
   ]
