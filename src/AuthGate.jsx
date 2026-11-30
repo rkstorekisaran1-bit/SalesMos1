@@ -127,7 +127,7 @@ export default function AuthGate({ children }) {
           <p style={{ color: "#666", fontSize: 14 }}>Masuk menggunakan akun yang terdaftar di Supabase.</p>
           {error && (
             <div style={{ background: "#ffe8e8", color: "#a00000", padding: 12, borderRadius: 7, marginBottom: 16, fontSize: 13 }}>
-              {error}
+              {typeof error === "string" ? error : error?.message || "Terjadi kesalahan."}
             </div>
           )}
           <form onSubmit={handleLogin}>

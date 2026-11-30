@@ -5,3 +5,4 @@ dist/
 !.env.example
 
 Chery_Sales_Admin_v1_Source.zip
+.vercel

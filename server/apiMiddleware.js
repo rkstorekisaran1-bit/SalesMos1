@@ -81,7 +81,7 @@ function buildCookie(name, value, maxAgeSeconds) {
   if (typeof maxAgeSeconds === "number") {
     parts.push(`Max-Age=${maxAgeSeconds}`);
   }
-  if (process.env.NODE_ENV === "production") {
+  if (process.env.VERCEL === "1" || process.env.NODE_ENV === "production") {
     parts.push("Secure");
   }
   return parts.join("; ");
@@ -108,6 +108,19 @@ function clearSessionCookies(res) {
 }
 
 function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
+  if (req.body !== undefined) {
+    if (typeof req.body === "object" && req.body !== null) {
+      return Promise.resolve(req.body);
+    }
+    if (typeof req.body === "string") {
+      try {
+        return Promise.resolve(JSON.parse(req.body || "{}"));
+      } catch {
+        return Promise.reject(new Error("INVALID_JSON"));
+      }
+    }
+  }
+
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -300,7 +313,7 @@ async function upsertRelated(supabase, table, customerId, values, allowedKeys) {
   }
 }
 
-export function registerApiMiddleware(middlewares, env = {}) {
+function resolveConfig(env = {}) {
   const supabaseUrl =
     env.SUPABASE_URL ||
     process.env.SUPABASE_URL ||
@@ -316,43 +329,46 @@ export function registerApiMiddleware(middlewares, env = {}) {
     process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
     "";
 
-  const config = {
+  return {
     url: supabaseUrl,
     key: supabaseKey,
     configured: Boolean(supabaseUrl && supabaseKey),
   };
+}
 
-  middlewares.use("/api", async (req, res, next) => {
-    // Biarkan endpoint lokal yang sudah ada di vite.config.js tetap ditangani
-    const reqUrl = new URL(req.url || "/", "http://localhost");
-    const pathname = reqUrl.pathname;
+export async function handleApiRequest(req, res, env = {}, next = null) {
+  const config = resolveConfig(env);
+  const reqUrl = new URL(req.url || "/", "http://localhost");
+  const rawPathname = reqUrl.pathname;
+  const pathname = rawPathname.replace(/^\/api(?=\/|$)/, "") || "/";
 
-    if (
-      pathname === "/docx-to-pdf" ||
+  if (
+    typeof next === "function" &&
+    (pathname === "/docx-to-pdf" ||
       pathname === "/ocr" ||
       pathname === "/local-templates" ||
-      pathname.startsWith("/local-templates/")
-    ) {
-      next();
+      pathname.startsWith("/local-templates/"))
+  ) {
+    next();
+    return;
+  }
+
+  const isLogin = pathname === "/auth/login";
+  if (!checkRateLimit(req, isLogin ? "login" : "api", isLogin ? 15 : 120)) {
+    sendJson(res, 429, { error: "Terlalu banyak permintaan. Coba lagi sebentar." });
+    return;
+  }
+
+  if (!config.configured) {
+    if (pathname === "/auth/session" && req.method === "GET") {
+      sendJson(res, 200, { authenticated: false, cloudConfigured: false });
       return;
     }
+    sendJson(res, 503, { error: "Layanan backend belum dikonfigurasi." });
+    return;
+  }
 
-    const isLogin = pathname === "/auth/login";
-    if (!checkRateLimit(req, isLogin ? "login" : "api", isLogin ? 15 : 120)) {
-      sendJson(res, 429, { error: "Terlalu banyak permintaan. Coba lagi sebentar." });
-      return;
-    }
-
-    if (!config.configured) {
-      if (pathname === "/auth/session" && req.method === "GET") {
-        sendJson(res, 200, { authenticated: false, cloudConfigured: false });
-        return;
-      }
-      sendJson(res, 503, { error: "Layanan backend belum dikonfigurasi." });
-      return;
-    }
-
-    try {
+  try {
       // --- AUTH ROUTES ---
       if (pathname === "/auth/session" && req.method === "GET") {
         const ctx = await resolveSession(req, res, config);
@@ -740,8 +756,13 @@ export function registerApiMiddleware(middlewares, env = {}) {
         sendJson(res, 400, { error: "Format JSON tidak valid." });
         return;
       }
-      console.error("[API Proxy Error]", err?.code || "", err?.message || err);
-      sendJson(res, 500, { error: "Terjadi kesalahan pada server." });
-    }
+    console.error("[API Proxy Error]", err?.code || "", err?.message || err);
+    sendJson(res, 500, { error: "Terjadi kesalahan pada server." });
+  }
+}
+
+export function registerApiMiddleware(middlewares, env = {}) {
+  middlewares.use("/api", (req, res, next) => {
+    handleApiRequest(req, res, env, next);
   });
 }

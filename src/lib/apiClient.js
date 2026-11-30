@@ -34,7 +34,12 @@ export async function apiRequest(path, options = {}) {
   }
 
   if (!response.ok) {
-    throw new Error(payload?.error || `Permintaan gagal (${response.status}).`);
+    const rawErr = payload?.error;
+    const message =
+      typeof rawErr === "string"
+        ? rawErr
+        : rawErr?.message || payload?.message || `Permintaan gagal (${response.status}).`;
+    throw new Error(message);
   }
 
   return payload;
