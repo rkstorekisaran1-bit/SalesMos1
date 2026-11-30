@@ -473,6 +473,45 @@ async function blobToBase64(file) {
   return btoa(binary);
 }
 
+let paddleServicePromise = null;
+
+async function getBrowserPaddleOcr() {
+  if (!paddleServicePromise) {
+    paddleServicePromise = (async () => {
+      const { PaddleOcrService, V5_LATIN_MOBILE_MODEL } = await import(
+        "ppu-paddle-ocr/web"
+      );
+      const service = new PaddleOcrService({
+        model: V5_LATIN_MOBILE_MODEL,
+      });
+      await service.initialize();
+      return service;
+    })().catch((err) => {
+      paddleServicePromise = null;
+      throw err;
+    });
+  }
+  return paddleServicePromise;
+}
+
+async function runBrowserPaddleOcr(file, onProgress) {
+  if (typeof onProgress === "function") onProgress(45);
+  const service = await getBrowserPaddleOcr();
+  if (typeof onProgress === "function") onProgress(70);
+
+  const arrayBuffer = await file.arrayBuffer();
+  const result = await service.recognize(arrayBuffer, { flatten: true });
+  if (typeof onProgress === "function") onProgress(100);
+
+  if (Array.isArray(result?.lines) && result.lines.length > 0) {
+    return result.lines
+      .map((item) => (typeof item === "string" ? item : item?.text || ""))
+      .filter(Boolean)
+      .join("\n");
+  }
+  return String(result?.text || "").trim();
+}
+
 export async function runOcrScan(file, mode = "auto", onProgress) {
   if (!file) {
     throw new Error("File gambar belum dipilih.");
@@ -480,9 +519,9 @@ export async function runOcrScan(file, mode = "auto", onProgress) {
 
   let rawText = "";
 
-  // Prioritaskan RapidOCR (Python ONNX) via server lokal karena jauh lebih akurat untuk e-KTP/NPWP
+  // 1. Prioritaskan RapidOCR (Python ONNX) jika berjalan di server lokal
   try {
-    if (typeof onProgress === "function") onProgress(30);
+    if (typeof onProgress === "function") onProgress(25);
     const base64 = await blobToBase64(file);
     const res = await fetch("/api/ocr-ktp", {
       method: "POST",
@@ -497,7 +536,16 @@ export async function runOcrScan(file, mode = "auto", onProgress) {
       }
     }
   } catch {
-    // Fallback ke Tesseract jika /api/ocr-ktp tidak tersedia
+    // Lanjut ke PaddleOCR ONNX di browser jika /api/ocr-ktp tidak tersedia
+  }
+
+  // 2. Jalankan PaddleOCR / ONNX langsung di browser user (gratis, pakai resource device user)
+  if (!rawText) {
+    try {
+      rawText = await runBrowserPaddleOcr(file, onProgress);
+    } catch {
+      // Fallback terakhir ke Tesseract jika WASM/model gagal dimuat
+    }
   }
 
   if (!rawText) {
