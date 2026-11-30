@@ -1,0 +1,1425 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Search,
+  FileText,
+  Printer,
+  ChevronLeft,
+  ChevronRight,
+  CheckCircle2,
+  AlertTriangle,
+  RefreshCw,
+  X,
+  Image as ImageIcon,
+  ExternalLink,
+  Upload,
+  ScanLine,
+  Trash2,
+} from "lucide-react";
+import {
+  buildParamsFromTags,
+  deleteLocalTemplate,
+  extractSpkSummary,
+  fetchLocalTemplates,
+  fetchMosTemplates,
+  initMosDocGenerator,
+  mapSpkToParams,
+  openMosPdfPrintWindow,
+  saveGeneratedMosDoc,
+  uploadLocalTemplate,
+} from "./lib/mosDocuments.js";
+import { getSavedDefaultCity, getSavedOpCredentials, loginToMos } from "./lib/opAuth.js";
+import { fetchSpkWithAutoLogin } from "./lib/spkApi.js";
+import { runOcrScan } from "./lib/ocrParser.js";
+import { logSalesActivity } from "./lib/activityLog.js";
+
+export default function MosDocGeneratorPage({
+  profile,
+  session,
+  spkData,
+  onSpkLoaded,
+  selectedSpk,
+  onSelectSpk,
+  onGoToGenerated,
+  onGoToSettings,
+}) {
+  const userId = profile?.id || session?.user?.id || "default";
+
+  const [templateSource, setTemplateSource] = useState("op"); // "op" | "local"
+  const [templates, setTemplates] = useState([]);
+  const [localTemplates, setLocalTemplates] = useState([]);
+  const [uploadingTemplate, setUploadingTemplate] = useState(false);
+  const [totalRecords, setTotalRecords] = useState(0);
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(3);
+  const [loadingList, setLoadingList] = useState(false);
+
+  const [activeGenerator, setActiveGenerator] = useState(null);
+  const [loadingForm, setLoadingForm] = useState(false);
+  const [formValues, setFormValues] = useState({});
+  const [saving, setSaving] = useState(false);
+
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  const [showSpkPicker, setShowSpkPicker] = useState(false);
+  const [spkSearch, setSpkSearch] = useState("");
+  const [loadingSpkList, setLoadingSpkList] = useState(false);
+
+  const [sidePreview, setSidePreview] = useState(null); // { label, url }
+  const [sidePreviewError, setSidePreviewError] = useState(false);
+  const [ocrBusy, setOcrBusy] = useState("");
+  const [ocrWarnings, setOcrWarnings] = useState([]);
+  const [ocrPreview, setOcrPreview] = useState(null);
+  const [showMediaModal, setShowMediaModal] = useState(false);
+  const [mediaErrors, setMediaErrors] = useState({});
+  const localPhotoRef = useRef(null);
+  const templateUploadRef = useRef(null);
+  const formPanelRef = useRef(null);
+
+  const spkHeaders = spkData?.headers || [];
+  const spkRows = spkData?.rows || [];
+
+  const selectedSpkSummary = useMemo(() => {
+    if (!selectedSpk?.cells?.length) return null;
+    return extractSpkSummary(spkHeaders, selectedSpk.cells);
+  }, [selectedSpk, spkHeaders]);
+
+  const filteredSpkRows = useMemo(() => {
+    const q = spkSearch.trim().toLowerCase();
+    if (!q) return spkRows;
+    return spkRows.filter(
+      (row) =>
+        row.sources?.some((s) => s.toLowerCase().includes(q)) ||
+        row.cells?.some((c) => String(c || "").toLowerCase().includes(q))
+    );
+  }, [spkRows, spkSearch]);
+
+  async function loadSpkDirectly() {
+    setLoadingSpkList(true);
+    setError("");
+    try {
+      const res = await fetchSpkWithAutoLogin({ userId, presetChoice: "1" });
+      onSpkLoaded?.({ headers: res.headers, rows: res.rows });
+    } catch (err) {
+      const msg = err?.message || "";
+      if (msg === "NO_OP_CREDS") {
+        setError("Akun OP belum diatur. Isi Username & Password OP di menu Pengaturan.");
+      } else if (msg.startsWith("LOCK::")) {
+        setError(msg.replace("LOCK::", ""));
+      } else {
+        setError("Gagal memuat data SPK: " + msg);
+      }
+    } finally {
+      setLoadingSpkList(false);
+    }
+  }
+
+  async function loadTemplates(targetPage = page, targetSearch = search, targetSize = pageSize) {
+    setLoadingList(true);
+    setError("");
+    try {
+      const res = await fetchMosTemplates({
+        start: targetPage * targetSize,
+        length: targetSize,
+        search: targetSearch,
+        draw: targetPage + 1,
+      });
+      setTemplates(res.items);
+      setTotalRecords(res.recordsFiltered);
+    } catch (err) {
+      if (err?.message === "SESSION_EXPIRED") {
+        const creds = getSavedOpCredentials(userId);
+        if (creds.username && creds.password) {
+          try {
+            const loginRes = await loginToMos(creds.username, creds.password);
+            if (loginRes.ok) {
+              const retry = await fetchMosTemplates({
+                start: targetPage * targetSize,
+                length: targetSize,
+                search: targetSearch,
+                draw: targetPage + 1,
+              });
+              setTemplates(retry.items);
+              setTotalRecords(retry.recordsFiltered);
+              return;
+            }
+            setError(loginRes.error || "Gagal login OP otomatis.");
+            return;
+          } catch (retryErr) {
+            setError(retryErr?.message || "Gagal terhubung ke OP.");
+            return;
+          }
+        }
+        setError("Akun OP belum diatur. Silahkan isi Username & Password OP di menu Pengaturan.");
+      } else {
+        setError(err?.message || "Gagal memuat daftar template MOS.");
+      }
+    } finally {
+      setLoadingList(false);
+    }
+  }
+
+  async function loadLocalTemplatesList() {
+    setLoadingList(true);
+    setError("");
+    try {
+      const items = await fetchLocalTemplates();
+      setLocalTemplates(items);
+    } catch (err) {
+      setError(err?.message || "Gagal memuat template lokal.");
+    } finally {
+      setLoadingList(false);
+    }
+  }
+
+  useEffect(() => {
+    loadTemplates(0, "", pageSize);
+    loadLocalTemplatesList();
+    const creds = getSavedOpCredentials(userId);
+    if (creds.username && creds.password && spkRows.length === 0) {
+      loadSpkDirectly();
+    }
+  }, []);
+
+  async function handleUploadCustomTemplate(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+
+    setUploadingTemplate(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await uploadLocalTemplate(file);
+      const newItem = {
+        no: "1",
+        fileName: res.fileName,
+        name: res.fileName.replace(/\.docx$/i, ""),
+        tags: res.tags || [],
+        size: file.size,
+        updatedAt: new Date().toISOString(),
+      };
+      setLocalTemplates((prev) => {
+        const filtered = prev.filter((t) => t.fileName !== res.fileName);
+        return [newItem, ...filtered].map((item, idx) => ({ ...item, no: String(idx + 1) }));
+      });
+      if (activeGenerator?.local_file_name === res.fileName) {
+        const nextParams = buildParamsFromTags(res.tags || []);
+        setActiveGenerator({
+          id: 0,
+          local_file_name: res.fileName,
+          template: newItem.name,
+          params: nextParams,
+        });
+        applySpkToCurrentForm(selectedSpk, nextParams);
+      }
+      setTemplateSource("local");
+      setPage(0);
+      setNotice(
+        `Template "${res.fileName}" berhasil disimpan ke folder templates (${res.tags?.length || 0} placeholder terdeteksi).`
+      );
+      loadLocalTemplatesList();
+    } catch (err) {
+      setError(err?.message || "Gagal mengunggah template DOCX.");
+    } finally {
+      setUploadingTemplate(false);
+    }
+  }
+
+  async function handleDeleteCustomTemplate(fileName) {
+    if (!confirm(`Hapus template "${fileName}" dari folder templates?`)) return;
+    setError("");
+    setLocalTemplates((prev) =>
+      prev
+        .filter((t) => t.fileName !== fileName)
+        .map((item, idx) => ({ ...item, no: String(idx + 1) }))
+    );
+    if (activeGenerator?.local_file_name === fileName) {
+      setActiveGenerator(null);
+      setFormValues({});
+      setSidePreview(null);
+      setOcrWarnings([]);
+    }
+    try {
+      await deleteLocalTemplate(fileName);
+      setNotice(`Template "${fileName}" berhasil dihapus.`);
+      loadLocalTemplatesList();
+    } catch (err) {
+      setError(err?.message || "Gagal menghapus template.");
+      loadLocalTemplatesList();
+    }
+  }
+
+  function handleSelectLocalTemplate(item) {
+    setError("");
+    setNotice("");
+    setSidePreview(null);
+    setOcrWarnings([]);
+    const params = buildParamsFromTags(item.tags);
+    const initData = {
+      id: 0,
+      local_file_name: item.fileName,
+      template: item.name,
+      params,
+    };
+    setActiveGenerator(initData);
+    applySpkToCurrentForm(selectedSpk, params);
+    setTimeout(() => {
+      formPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 100);
+  }
+
+  function applySpkToCurrentForm(spkRow, params = activeGenerator?.params) {
+    if (!params?.length) return;
+    const mapped = mapSpkToParams(
+      spkHeaders,
+      spkRow?.cells || [],
+      params,
+      profile?.full_name || ""
+    );
+    if ("city" in mapped && !mapped.city) {
+      mapped.city = getSavedDefaultCity(userId);
+    }
+    setFormValues(mapped);
+  }
+
+  async function handleSelectTemplate(item) {
+    setError("");
+    setNotice("");
+    setSidePreview(null);
+    setOcrWarnings([]);
+    setLoadingForm(true);
+    try {
+      const initData = await initMosDocGenerator(item.id);
+      setActiveGenerator(initData);
+      applySpkToCurrentForm(selectedSpk, initData.params);
+      setTimeout(() => {
+        formPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 100);
+    } catch (err) {
+      if (err?.message === "SESSION_EXPIRED") {
+        setError("Session OP habis. Klik Refresh untuk menyambung ulang.");
+      } else {
+        setError(err?.message || "Gagal memuat form template.");
+      }
+    } finally {
+      setLoadingForm(false);
+    }
+  }
+
+  async function runAutoOcr(fileOrBlob, mode, targetRole = "so", previewUrl = "") {
+    if (!fileOrBlob || !activeGenerator) return;
+    setError("");
+    setNotice("");
+    setOcrWarnings([]);
+    setOcrBusy("Membaca dokumen... 0%");
+    try {
+      const { data, warnings, detectedType } = await runOcrScan(fileOrBlob, mode, (pct) => {
+        setOcrBusy(`Membaca dokumen... ${pct}%`);
+      });
+
+      const docLabel = detectedType === "npwp" ? "NPWP" : "KTP";
+      window.alert(`Dokumen terdeteksi sebagai ${docLabel}.`);
+
+      const paramMap = new Map(activeGenerator.params.map((p) => [p.id, p.label || p.id]));
+      const candidateFields = [];
+
+      const pushCandidate = (id, ocrVal) => {
+        if (!paramMap.has(id)) return;
+        candidateFields.push({
+          id,
+          label: paramMap.get(id),
+          currentVal: formValues[id] || "",
+          ocrVal: ocrVal || "",
+          apply: Boolean(ocrVal),
+        });
+      };
+
+      if (detectedType === "npwp") {
+        if (targetRole === "stnk") {
+          pushCandidate("car_license_name", data.company || data.name);
+          pushCandidate("car_license_address", data.address);
+          pushCandidate("id_number", data.id_number || data.npwp);
+          pushCandidate("company", data.company);
+        } else {
+          pushCandidate("id_number", data.id_number || data.npwp);
+          pushCandidate("name", data.name || data.company);
+          pushCandidate("company", data.company);
+          pushCandidate("address", data.address);
+        }
+      } else {
+        if (targetRole === "stnk") {
+          pushCandidate("car_license_name", data.name);
+          pushCandidate("car_license_address", data.address);
+          pushCandidate("car_license_district", data.car_license_district);
+          pushCandidate("id_number", data.id_number);
+        } else {
+          pushCandidate("id_number", data.id_number);
+          pushCandidate("name", data.name);
+          pushCandidate("address", data.address);
+          pushCandidate("birth_place", data.birth_place);
+          pushCandidate("birth_date", data.birth_date);
+          pushCandidate("occupation", data.occupation);
+          pushCandidate("car_license_district", data.car_license_district);
+          pushCandidate("kelurahan", data.kelurahan);
+          pushCandidate("kecamatan", data.kecamatan);
+        }
+      }
+
+      setOcrWarnings(warnings);
+      setOcrPreview({
+        mode: detectedType,
+        targetRole,
+        imageUrl: previewUrl,
+        warnings,
+        items: candidateFields,
+      });
+    } catch (err) {
+      setError("Gagal membaca dokumen: " + (err?.message || "OCR error"));
+    } finally {
+      setOcrBusy("");
+    }
+  }
+
+  function applyOcrPreviewToForm() {
+    if (!ocrPreview) return;
+    setFormValues((prev) => {
+      const next = { ...prev };
+      for (const item of ocrPreview.items) {
+        if (item.apply && item.ocrVal.trim()) {
+          next[item.id] = item.ocrVal.trim();
+        }
+      }
+      return next;
+    });
+    setNotice("Hasil koreksi OCR diterapkan ke form. Pastikan semua kolom sudah sesuai sebelum simpan.");
+    setOcrPreview(null);
+  }
+
+  async function showAndScanMosPhoto(mode, ctg, label) {
+    const spkNo = selectedSpkSummary?.spkNo;
+    if (!spkNo) {
+      localPhotoRef.current?.click();
+      return;
+    }
+    const url = `/mos-proxy/administrator/get-media.php?module=spk&id=${encodeURIComponent(
+      spkNo
+    )}&ctg=${ctg}`;
+    setSidePreviewError(false);
+    setSidePreview({ label, url });
+
+    setOcrBusy(`Mengambil foto ${mode.toUpperCase()} dari MOS...`);
+    try {
+      const res = await fetch(url, { credentials: "include" });
+      if (!res.ok) throw new Error(`Foto (${ctg}) belum tersedia di MOS.`);
+      const ct = res.headers.get("content-type") || "";
+      if (!ct.startsWith("image/")) throw new Error(`Lampiran (${ctg}) bukan gambar di MOS.`);
+      const blob = await res.blob();
+      if (!blob.size) throw new Error(`File gambar (${ctg}) kosong di MOS.`);
+      await runAutoOcr(blob, mode, ctg === "ktp-stnk" ? "stnk" : "so", url);
+    } catch (err) {
+      setOcrBusy("");
+      setError(err?.message || `Gagal mengambil foto ${mode.toUpperCase()} dari MOS.`);
+    }
+  }
+
+  function handleLocalPhotoPreview(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    setSidePreviewError(false);
+    setSidePreview({ label: file.name, url });
+    runAutoOcr(file, "ktp", "so", url);
+  }
+
+  function validateFormBeforeSave() {
+    if (!activeGenerator) return [];
+    const issues = [];
+    const fieldIds = new Set(activeGenerator.params.map((p) => p.id));
+
+    if (fieldIds.has("name") && !String(formValues.name || "").trim()) {
+      issues.push("Nama belum diisi.");
+    }
+    if (fieldIds.has("id_number")) {
+      const nik = String(formValues.id_number || "").replace(/\D/g, "");
+      if (!nik) {
+        issues.push("No. KTP / NIK belum diisi.");
+      } else if (nik.length !== 16) {
+        issues.push(`No. KTP / NIK harus 16 digit (saat ini ${nik.length} digit).`);
+      }
+    }
+    if (fieldIds.has("address") && !String(formValues.address || "").trim()) {
+      issues.push("Alamat belum diisi.");
+    }
+    return issues;
+  }
+
+  async function handleSaveAndPdf(event) {
+    event.preventDefault();
+    if (!activeGenerator) return;
+
+    setError("");
+    setNotice("");
+
+    const validationIssues = validateFormBeforeSave();
+    if (validationIssues.length > 0) {
+      setError("Validasi data gagal:\n• " + validationIssues.join(" • "));
+      return;
+    }
+
+    const applicantName =
+      formValues.name ||
+      formValues.car_license_name ||
+      selectedSpkSummary?.customerName ||
+      "Tanpa Nama";
+
+    const confirmed = window.confirm(
+      `Sudah pastikan data benar semua ya?\n\nTemplate: ${activeGenerator.template}\nPemohon: ${applicantName}${
+        formValues.id_number ? `\nNo. KTP: ${formValues.id_number}` : ""
+      }`
+    );
+    if (!confirmed) return;
+
+    setSaving(true);
+
+    try {
+
+      const vehicleInfo = [
+        formValues.type || selectedSpkSummary?.vehicleType,
+        formValues.color || selectedSpkSummary?.color,
+        formValues.chassis_number || selectedSpkSummary?.vin,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+
+      const docPayload = {
+        mos_template_id: activeGenerator.id || 0,
+        local_file_name: activeGenerator.local_file_name || null,
+        template_name: activeGenerator.template,
+        applicant_name: applicantName,
+        spk_no: selectedSpkSummary?.spkNo || null,
+        vehicle_info: vehicleInfo || null,
+        sales_name: formValues.sales_person || profile?.full_name || null,
+        form_values: formValues,
+        form_fields: activeGenerator.params,
+      };
+
+      const saved = await saveGeneratedMosDoc(docPayload, {
+        userId: session?.user?.id,
+      });
+
+      await logSalesActivity({
+        userId: profile?.id || session?.user?.id,
+        userName: profile?.full_name || formValues.sales_person,
+        spvId: profile?.reports_to || null,
+        action: "generate_doc",
+        templateName: activeGenerator.template,
+        applicantName,
+        spkNo: selectedSpkSummary?.spkNo || null,
+      });
+
+      setNotice(
+        `Dokumen "${activeGenerator.template}" untuk ${applicantName} berhasil disimpan.`
+      );
+      await openMosPdfPrintWindow(saved);
+    } catch (err) {
+      setError(err?.message || "Gagal menyimpan atau membuat PDF.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const filteredLocalTemplates = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return localTemplates;
+    return localTemplates.filter((item) =>
+      item.name.toLowerCase().includes(q) || item.fileName.toLowerCase().includes(q)
+    );
+  }, [localTemplates, search]);
+
+  const activeTotalRecords =
+    templateSource === "local" ? filteredLocalTemplates.length : totalRecords;
+  const totalPages = Math.max(1, Math.ceil(activeTotalRecords / pageSize));
+  const displayedTemplates = useMemo(() => {
+    if (templateSource === "op") return templates;
+    const safeP = Math.min(page, totalPages - 1);
+    return filteredLocalTemplates.slice(safeP * pageSize, safeP * pageSize + pageSize);
+  }, [templateSource, templates, filteredLocalTemplates, page, pageSize, totalPages]);
+
+  return (
+    <div className="mos-generator">
+      <div className="panel">
+        <div className="panelhead">
+          <div>
+            <h3>Data SPK Terpilih</h3>
+            <p>Cari dan pilih data SPK langsung di sini tanpa perlu pindah halaman.</p>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => {
+                setShowSpkPicker(true);
+                if (spkRows.length === 0) loadSpkDirectly();
+              }}
+            >
+              <Search size={15} />
+              {selectedSpk ? "Ganti / Cari SPK" : "Cari & Pilih Data SPK"}
+            </button>
+          </div>
+        </div>
+
+        {selectedSpkSummary ? (
+          <div className="selectedCustomer" style={{ margin: 0 }}>
+            <div className="avatar large">
+              {(selectedSpkSummary.customerName || "SPK").slice(0, 2).toUpperCase()}
+            </div>
+            <div style={{ flex: 1, minWidth: 180 }}>
+              <b>{selectedSpkSummary.customerName || "Pelanggan SPK"}</b>
+              <small>
+                No. SPK: {selectedSpkSummary.spkNo || "-"} · Tipe:{" "}
+                {selectedSpkSummary.vehicleType || "-"} · Warna:{" "}
+                {selectedSpkSummary.color || "-"}
+              </small>
+            </div>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => onSelectSpk(null)}
+            >
+              Lepas Pilihan
+            </button>
+            {selectedSpkSummary.spkNo && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  setMediaErrors({});
+                  setShowMediaModal(true);
+                }}
+              >
+                <ImageIcon size={15} />
+                Lihat KTP SPK
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="muted">
+            {loadingSpkList
+              ? "Sedang memuat daftar SPK..."
+              : `Belum ada SPK dipilih (${spkRows.length} data SPK siap dipilih). Klik "Cari & Pilih Data SPK" di atas.`}
+          </div>
+        )}
+      </div>
+
+      {error && (
+        <div className="alert-box error">
+          <AlertTriangle size={18} style={{ flexShrink: 0 }} />
+          <span style={{ flex: 1 }}>{error}</span>
+          {onGoToSettings && error.includes("Pengaturan") && (
+            <button type="button" className="secondary" onClick={onGoToSettings}>
+              Ke Pengaturan
+            </button>
+          )}
+        </div>
+      )}
+
+      {notice && (
+        <div className="notice" style={{ alignItems: "center" }}>
+          <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <CheckCircle2 size={16} />
+            {notice}
+          </span>
+          <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+            <button type="button" onClick={() => setNotice("")}>
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="doclayout">
+        <div className="panel">
+          <div className="panelhead">
+            <div>
+              <h3>Daftar Template Dokumen</h3>
+              <p>Pilih dari Template OP atau upload Template Sendiri (.docx).</p>
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <input
+                ref={templateUploadRef}
+                type="file"
+                accept=".docx"
+                style={{ display: "none" }}
+                onChange={handleUploadCustomTemplate}
+              />
+              <button
+                type="button"
+                className="primary"
+                disabled={uploadingTemplate}
+                onClick={() => templateUploadRef.current?.click()}
+              >
+                <Upload size={15} />
+                {uploadingTemplate ? "Mengunggah..." : "Upload .docx"}
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() =>
+                  templateSource === "local"
+                    ? loadLocalTemplatesList()
+                    : loadTemplates(page, search, pageSize)
+                }
+                disabled={loadingList}
+              >
+                <RefreshCw size={15} />
+                Refresh
+              </button>
+            </div>
+          </div>
+
+          <div className="btn-row" style={{ marginTop: 0, marginBottom: 14 }}>
+            <button
+              type="button"
+              className={templateSource === "op" ? "primary" : "secondary"}
+              onClick={() => {
+                setTemplateSource("op");
+                setPage(0);
+              }}
+            >
+              Template OP
+            </button>
+            <button
+              type="button"
+              className={templateSource === "local" ? "primary" : "secondary"}
+              onClick={() => {
+                setTemplateSource("local");
+                setPage(0);
+                loadLocalTemplatesList();
+              }}
+            >
+              Template Sendiri ({localTemplates.length})
+            </button>
+          </div>
+
+          <form
+            className="toolbar"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setPage(0);
+              if (templateSource === "op") {
+                loadTemplates(0, search, pageSize);
+              }
+            }}
+          >
+            <div className="search">
+              <Search size={16} />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  if (templateSource === "local") setPage(0);
+                }}
+                placeholder="Cari nama template dokumen..."
+              />
+            </div>
+            <select
+              value={pageSize}
+              onChange={(e) => {
+                const nextSize = Number(e.target.value);
+                setPageSize(nextSize);
+                setPage(0);
+                if (templateSource === "op") {
+                  loadTemplates(0, search, nextSize);
+                }
+              }}
+              style={{
+                border: "1px solid #e1e6ed",
+                borderRadius: 8,
+                padding: "8px 10px",
+                fontSize: 12,
+              }}
+            >
+              <option value={3}>3 / hal</option>
+              <option value={10}>10 / hal</option>
+              <option value={25}>25 / hal</option>
+              <option value={50}>50 / hal</option>
+            </select>
+            <button type="submit" className="primary" disabled={loadingList}>
+              Cari
+            </button>
+          </form>
+
+          <div className="tablewrap desktop-only">
+            <table className="fit-table">
+              <thead>
+                <tr>
+                  <th style={{ width: 44 }}>No</th>
+                  <th>Nama Template</th>
+                  <th style={{ width: templateSource === "local" ? 130 : 90 }}>Aksi</th>
+                </tr>
+              </thead>
+              <tbody>
+                {displayedTemplates.map((item) => (
+                  <tr key={item.fileName || `${item.id}-${item.no}`}>
+                    <td>{item.no}</td>
+                    <td className="wrap-cell">
+                      <b>{item.name}</b>
+                      <small>
+                        {templateSource === "local"
+                          ? `${item.tags?.length || 0} placeholder · ${item.fileName}`
+                          : `ID: ${item.id}`}
+                      </small>
+                    </td>
+                    <td>
+                      <div className="actions">
+                        <button
+                          type="button"
+                          className="primary"
+                          style={{ padding: "7px 10px", fontSize: 11 }}
+                          onClick={() =>
+                            templateSource === "local"
+                              ? handleSelectLocalTemplate(item)
+                              : handleSelectTemplate(item)
+                          }
+                          disabled={loadingForm}
+                        >
+                          <FileText size={14} />
+                          Pilih
+                        </button>
+                        {templateSource === "local" && (
+                          <button
+                            type="button"
+                            title="Hapus template"
+                            onClick={() => handleDeleteCustomTemplate(item.fileName)}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="mobile-only mobile-card-list">
+            {displayedTemplates.map((item) => (
+              <div className="mobile-card" key={item.fileName || `${item.id}-${item.no}`}>
+                <div className="mobile-card-top">
+                  <div>
+                    <b>{item.name}</b>
+                    <small>
+                      No. {item.no} ·{" "}
+                      {templateSource === "local"
+                        ? `${item.tags?.length || 0} placeholder`
+                        : `Template ID: ${item.id}`}
+                    </small>
+                  </div>
+                </div>
+                <div className="mobile-card-actions">
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() =>
+                      templateSource === "local"
+                        ? handleSelectLocalTemplate(item)
+                        : handleSelectTemplate(item)
+                    }
+                    disabled={loadingForm}
+                  >
+                    <FileText size={14} />
+                    Pilih Template
+                  </button>
+                  {templateSource === "local" && (
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => handleDeleteCustomTemplate(item.fileName)}
+                    >
+                      <Trash2 size={14} />
+                      Hapus
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {!displayedTemplates.length && (
+            <div className="empty">
+              {loadingList
+                ? "Memuat daftar template..."
+                : templateSource === "local"
+                ? "Belum ada template di folder templates. Klik Upload .docx untuk menambahkan."
+                : "Belum ada template OP yang tampil. Klik Refresh atau cek akun OP di Pengaturan."}
+            </div>
+          )}
+
+          <div className="pagination-bar">
+            <span>
+              Halaman {page + 1} dari {totalPages} (Total {activeTotalRecords} template)
+            </span>
+            <div className="btn-row" style={{ marginTop: 0 }}>
+              <button
+                type="button"
+                className="secondary"
+                disabled={page === 0 || loadingList}
+                onClick={() => {
+                  const prev = Math.max(0, page - 1);
+                  setPage(prev);
+                  if (templateSource === "op") loadTemplates(prev, search, pageSize);
+                }}
+              >
+                <ChevronLeft size={15} /> Prev
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={page + 1 >= totalPages || loadingList}
+                onClick={() => {
+                  const next = page + 1;
+                  setPage(next);
+                  if (templateSource === "op") loadTemplates(next, search, pageSize);
+                }}
+              >
+                Next <ChevronRight size={15} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="panel" ref={formPanelRef}>
+          <div className="panelhead">
+            <div>
+              <h3>{activeGenerator ? activeGenerator.template : "Form Generator Dokumen"}</h3>
+              <p>
+                {activeGenerator
+                  ? `Template ID #${activeGenerator.id} · Lengkapi data lalu simpan & buat PDF.`
+                  : "Pilih salah satu template untuk memunculkan form."}
+              </p>
+            </div>
+          </div>
+
+          {loadingForm && <div className="empty">Memuat form template...</div>}
+
+          {!loadingForm && activeGenerator && (
+            <form onSubmit={handleSaveAndPdf}>
+              <div
+                style={{
+                  background: "#f8fafc",
+                  border: "1px solid #e2e8f0",
+                  borderRadius: 10,
+                  padding: 12,
+                  marginBottom: 14,
+                }}
+              >
+                <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 8, color: "#1e293b" }}>
+                  Fill Otomatis & Foto KTP / NPWP (Side-by-Side)
+                </div>
+                <div className="btn-row" style={{ marginTop: 0 }}>
+                  <input
+                    ref={localPhotoRef}
+                    type="file"
+                    accept="image/*"
+                    style={{ display: "none" }}
+                    onChange={handleLocalPhotoPreview}
+                  />
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={Boolean(ocrBusy)}
+                    onClick={() => showAndScanMosPhoto("ktp", "ktp-so", "KTP Pemesan (MOS)")}
+                  >
+                    <ScanLine size={15} />
+                    Fill KTP Pemesan
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={Boolean(ocrBusy)}
+                    onClick={() => showAndScanMosPhoto("ktp", "ktp-stnk", "KTP STNK (MOS)")}
+                  >
+                    <ScanLine size={15} />
+                    Fill KTP STNK
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={Boolean(ocrBusy)}
+                    onClick={() => localPhotoRef.current?.click()}
+                  >
+                    <Upload size={15} />
+                    Foto Lokal
+                  </button>
+                  {sidePreview && (
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => setSidePreview(null)}
+                    >
+                      <X size={15} />
+                      Tutup Foto
+                    </button>
+                  )}
+                  {ocrBusy && <span className="tag">{ocrBusy}</span>}
+                </div>
+                {ocrWarnings.length > 0 && (
+                  <div className="warning" style={{ marginTop: 10, padding: 10 }}>
+                    <b>Catatan OCR:</b>
+                    <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+                      {ocrWarnings.map((w, i) => (
+                        <li key={i}>{w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {sidePreview && (
+                  <div
+                    style={{
+                      marginTop: 12,
+                      padding: 10,
+                      background: "#fff",
+                      border: "1px solid #cbd5e1",
+                      borderRadius: 8,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        marginBottom: 8,
+                      }}
+                    >
+                      <b style={{ fontSize: 12 }}>{sidePreview.label}</b>
+                      <a
+                        href={sidePreview.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="textbtn"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                      >
+                        Buka Ukuran Penuh <ExternalLink size={12} />
+                      </a>
+                    </div>
+                    {sidePreviewError ? (
+                      <div className="empty" style={{ padding: 16 }}>
+                        Foto belum tersedia di MOS untuk SPK ini.
+                      </div>
+                    ) : (
+                      <img
+                        src={sidePreview.url}
+                        alt={sidePreview.label}
+                        onError={() => setSidePreviewError(true)}
+                        style={{
+                          width: "100%",
+                          maxHeight: 280,
+                          objectFit: "contain",
+                          borderRadius: 6,
+                        }}
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div style={{ maxHeight: 520, overflowY: "auto", paddingRight: 4 }}>
+                {activeGenerator.params.map((field) => (
+                  <div className="field" key={field.id}>
+                    <label>{field.label || field.id}</label>
+                    <input
+                      type={field.type === "date" ? "date" : "text"}
+                      value={formValues[field.id] ?? ""}
+                      onChange={(e) =>
+                        setFormValues((prev) => ({
+                          ...prev,
+                          [field.id]: e.target.value,
+                        }))
+                      }
+                      placeholder={`Masukkan ${field.label || field.id}`}
+                    />
+                  </div>
+                ))}
+              </div>
+
+              <div className="btn-row">
+                <button type="submit" className="primary" disabled={saving}>
+                  <Printer size={16} />
+                  {saving ? "Menyimpan..." : "Simpan & Buat PDF"}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {!loadingForm && !activeGenerator && (
+            <div className="empty">
+              Klik tombol <b>Pilih</b> pada salah satu template untuk mengisi data dan membuat PDF.
+            </div>
+          )}
+        </div>
+      </div>
+
+      {ocrPreview && (
+        <div className="modalback">
+          <div className="modal" style={{ maxWidth: 760, width: "95%" }}>
+            <div className="modalhead">
+              <div>
+                <h2>Preview & Koreksi Hasil Scan ({ocrPreview.mode.toUpperCase()})</h2>
+                <p>Periksa dan koreksi kolom yang terbaca sebelum diterapkan ke form.</p>
+              </div>
+              <button
+                type="button"
+                className="iconbtn"
+                onClick={() => setOcrPreview(null)}
+              >
+                <X />
+              </button>
+            </div>
+            <div className="formscroll">
+              {ocrPreview.imageUrl && (
+                <div style={{ margin: "10px 0 14px", textAlign: "center" }}>
+                  <img
+                    src={ocrPreview.imageUrl}
+                    alt="Preview Dokumen"
+                    style={{
+                      maxWidth: "100%",
+                      maxHeight: 220,
+                      objectFit: "contain",
+                      borderRadius: 8,
+                      border: "1px solid #cbd5e1",
+                    }}
+                  />
+                </div>
+              )}
+
+              {ocrPreview.warnings.length > 0 && (
+                <div className="warning" style={{ marginTop: 0, marginBottom: 12 }}>
+                  <b>Catatan Validasi:</b>
+                  <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+                    {ocrPreview.warnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <div className="tablewrap">
+                <table className="fit-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: 42 }}>Pilih</th>
+                      <th>Kolom Form</th>
+                      <th>Data Saat Ini (SPK)</th>
+                      <th>Hasil Scan (Bisa Dikoreksi)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ocrPreview.items.map((item, idx) => (
+                      <tr key={item.id}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={item.apply}
+                            onChange={(e) =>
+                              setOcrPreview((prev) => ({
+                                ...prev,
+                                items: prev.items.map((it, i) =>
+                                  i === idx ? { ...it, apply: e.target.checked } : it
+                                ),
+                              }))
+                            }
+                          />
+                        </td>
+                        <td><b>{item.label}</b></td>
+                        <td className="wrap-cell">{item.currentVal || "-"}</td>
+                        <td>
+                          <input
+                            type="text"
+                            value={item.ocrVal}
+                            onChange={(e) =>
+                              setOcrPreview((prev) => ({
+                                ...prev,
+                                items: prev.items.map((it, i) =>
+                                  i === idx
+                                    ? { ...it, ocrVal: e.target.value, apply: true }
+                                    : it
+                                ),
+                              }))
+                            }
+                            style={{
+                              width: "100%",
+                              padding: "7px 9px",
+                              borderRadius: 6,
+                              border: item.ocrVal ? "1px solid #cbd5e1" : "1px solid #f59e0b",
+                              background: item.ocrVal ? "#fff" : "#fffbeb",
+                              fontSize: 12,
+                            }}
+                          />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div className="modalfoot">
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setOcrPreview(null)}
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={applyOcrPreviewToForm}
+              >
+                Terapkan ke Form
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showMediaModal && selectedSpkSummary?.spkNo && (
+        <div className="modalback">
+          <div className="modal" style={{ maxWidth: 880, width: "95%" }}>
+            <div className="modalhead">
+              <div>
+                <h2>Galeri KTP SPK {selectedSpkSummary.spkNo}</h2>
+                <p>Pelanggan: <b>{selectedSpkSummary.customerName || "-"}</b></p>
+              </div>
+              <button
+                type="button"
+                className="iconbtn"
+                onClick={() => setShowMediaModal(false)}
+              >
+                <X />
+              </button>
+            </div>
+            <div className="formscroll">
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
+                  gap: 16,
+                  paddingTop: 10,
+                }}
+              >
+                {[
+                  { key: "ktp-so", label: "KTP Pemesan (ktp-so)" },
+                  { key: "ktp-stnk", label: "KTP STNK (ktp-stnk)" },
+                ].map((item) => {
+                  const url = `/mos-proxy/administrator/get-media.php?module=spk&id=${encodeURIComponent(
+                    selectedSpkSummary.spkNo
+                  )}&ctg=${item.key}`;
+                  const hasErr = Boolean(mediaErrors[item.key]);
+                  return (
+                    <div
+                      key={item.key}
+                      style={{
+                        border: "1px solid #e2e8f0",
+                        borderRadius: 10,
+                        padding: 12,
+                        background: "#f8fafc",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          marginBottom: 10,
+                        }}
+                      >
+                        <b style={{ fontSize: 12 }}>{item.label}</b>
+                        <a
+                          href={url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="textbtn"
+                          style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                        >
+                          Buka <ExternalLink size={12} />
+                        </a>
+                      </div>
+                      {hasErr ? (
+                        <div className="empty" style={{ padding: 24 }}>
+                          Gambar belum tersedia di MOS.
+                        </div>
+                      ) : (
+                        <img
+                          src={url}
+                          alt={item.label}
+                          onError={() =>
+                            setMediaErrors((prev) => ({ ...prev, [item.key]: true }))
+                          }
+                          style={{
+                            width: "100%",
+                            maxHeight: 340,
+                            objectFit: "contain",
+                            borderRadius: 8,
+                            background: "#fff",
+                            border: "1px solid #e2e8f0",
+                          }}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="modalfoot">
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setShowMediaModal(false)}
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showSpkPicker && (
+        <div className="modalback">
+          <div className="modal" style={{ maxWidth: 880, width: "95%" }}>
+            <div className="modalhead">
+              <div>
+                <h2>Pilih Data SPK</h2>
+                <p>Cari dan pilih baris SPK untuk mengisi otomatis form dokumen.</p>
+              </div>
+              <button
+                type="button"
+                className="iconbtn"
+                onClick={() => setShowSpkPicker(false)}
+              >
+                <X />
+              </button>
+            </div>
+
+            <div className="formscroll">
+              <div className="toolbar">
+                <div className="search">
+                  <Search size={16} />
+                  <input
+                    type="text"
+                    value={spkSearch}
+                    onChange={(e) => setSpkSearch(e.target.value)}
+                    placeholder="Cari No. SPK, nama pemesan, tipe, warna..."
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={loadSpkDirectly}
+                  disabled={loadingSpkList}
+                >
+                  <RefreshCw size={15} />
+                  {loadingSpkList ? "Memuat..." : "Muat Ulang SPK"}
+                </button>
+              </div>
+
+              {loadingSpkList ? (
+                <div className="empty">Sedang mengambil data SPK dari OP...</div>
+              ) : spkRows.length === 0 ? (
+                <div className="empty">
+                  Belum ada data SPK. Klik <b>Muat Ulang SPK</b> di atas (pastikan akun OP sudah diisi di Pengaturan).
+                </div>
+              ) : (
+                <>
+                  <div className="tablewrap desktop-only">
+                    <table className="fit-table">
+                      <thead>
+                        <tr>
+                          <th>Status</th>
+                          <th>No. SPK / SO</th>
+                          <th>Nama Pemesan</th>
+                          <th>Tipe / Warna</th>
+                          <th style={{ width: 100 }}>Aksi</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredSpkRows.slice(0, 50).map((row, idx) => {
+                          const s = extractSpkSummary(spkHeaders, row.cells);
+                          return (
+                            <tr key={idx}>
+                              <td>
+                                <span className="tag">{row.sources?.join(" + ") || "SPK"}</span>
+                              </td>
+                              <td>{s.spkNo || "-"}</td>
+                              <td className="wrap-cell">
+                                <b>{s.customerName || "-"}</b>
+                              </td>
+                              <td className="wrap-cell">
+                                {[s.vehicleType, s.color].filter(Boolean).join(" · ") || "-"}
+                              </td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="primary"
+                                  onClick={() => {
+                                    onSelectSpk(row);
+                                    applySpkToCurrentForm(row);
+                                    setShowSpkPicker(false);
+                                  }}
+                                >
+                                  Pilih SPK
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="mobile-only mobile-card-list">
+                    {filteredSpkRows.slice(0, 50).map((row, idx) => {
+                      const s = extractSpkSummary(spkHeaders, row.cells);
+                      return (
+                        <div className="mobile-card" key={idx}>
+                          <div className="mobile-card-top">
+                            <div>
+                              <b>{s.customerName || "-"}</b>
+                              <small>No. SPK: {s.spkNo || "-"}</small>
+                            </div>
+                            <span className="tag">{row.sources?.join(" + ") || "SPK"}</span>
+                          </div>
+                          <div className="mobile-card-meta">
+                            <span>{[s.vehicleType, s.color].filter(Boolean).join(" · ") || "-"}</span>
+                          </div>
+                          <div className="mobile-card-actions">
+                            <button
+                              type="button"
+                              className="primary"
+                              onClick={() => {
+                                onSelectSpk(row);
+                                applySpkToCurrentForm(row);
+                                setShowSpkPicker(false);
+                              }}
+                            >
+                              Pilih SPK
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

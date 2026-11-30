@@ -1,0 +1,747 @@
+import { createClient } from "@supabase/supabase-js";
+
+const VALID_ROLES = new Set([
+  "admin",
+  "manager",
+  "sales_manager",
+  "sales_admin",
+  "sales",
+]);
+
+const ACCESS_COOKIE = "mos_access_token";
+const REFRESH_COOKIE = "mos_refresh_token";
+const MAX_LIMIT = 50;
+
+const CUSTOMER_COLS =
+  "id, full_name, nik, birth_place, birth_date, occupation, address, phone, email, sales_name, created_by, created_at, updated_at";
+const VEHICLE_COLS =
+  "id, customer_id, model, variant, color, year, vin, engine_no, spk_no, created_at";
+const PAYMENT_COLS =
+  "id, customer_id, price, discount, down_payment, payment_method, leasing, receipt_no, created_at";
+const MOS_DOC_COLS =
+  "id, mos_template_id, template_name, applicant_name, spk_no, vehicle_info, sales_name, form_values, form_fields, created_by, created_at, updated_at";
+const ACTIVITY_COLS =
+  "id, user_id, user_name, spv_id, action, template_name, applicant_name, spk_no, details, created_at";
+const PROFILE_COLS = "id, full_name, role, reports_to";
+
+const rateBuckets = new Map();
+
+function setSecurityHeaders(res) {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Cache-Control", "no-store");
+}
+
+function sendJson(res, statusCode, payload) {
+  setSecurityHeaders(res);
+  res.statusCode = statusCode;
+  res.setHeader("Content-Type", "application/json");
+  res.end(JSON.stringify(payload));
+}
+
+function checkRateLimit(req, bucketName, maxRequests, windowMs = 60_000) {
+  const ip =
+    String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() ||
+    req.socket?.remoteAddress ||
+    "unknown";
+  const key = `${bucketName}:${ip}`;
+  const now = Date.now();
+  const timestamps = (rateBuckets.get(key) || []).filter(
+    (ts) => now - ts < windowMs
+  );
+  if (timestamps.length >= maxRequests) {
+    return false;
+  }
+  timestamps.push(now);
+  rateBuckets.set(key, timestamps);
+  return true;
+}
+
+function parseCookies(req) {
+  const header = req.headers.cookie || "";
+  const out = {};
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function buildCookie(name, value, maxAgeSeconds) {
+  const parts = [
+    `${name}=${encodeURIComponent(value)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+  ];
+  if (typeof maxAgeSeconds === "number") {
+    parts.push(`Max-Age=${maxAgeSeconds}`);
+  }
+  if (process.env.NODE_ENV === "production") {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+function setSessionCookies(res, session) {
+  if (!session?.access_token) return;
+  const cookies = [
+    buildCookie(ACCESS_COOKIE, session.access_token, session.expires_in || 3600),
+  ];
+  if (session.refresh_token) {
+    cookies.push(
+      buildCookie(REFRESH_COOKIE, session.refresh_token, 60 * 60 * 24 * 14)
+    );
+  }
+  res.setHeader("Set-Cookie", cookies);
+}
+
+function clearSessionCookies(res) {
+  res.setHeader("Set-Cookie", [
+    buildCookie(ACCESS_COOKIE, "", 0),
+    buildCookie(REFRESH_COOKIE, "", 0),
+  ]);
+}
+
+function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let aborted = false;
+
+    req.on("data", (chunk) => {
+      if (aborted) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        aborted = true;
+        reject(new Error("PAYLOAD_TOO_LARGE"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (aborted) return;
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
+      } catch {
+        reject(new Error("INVALID_JSON"));
+      }
+    });
+    req.on("error", () => {
+      if (!aborted) reject(new Error("READ_ERROR"));
+    });
+  });
+}
+
+function parseLimit(raw, fallback = MAX_LIMIT) {
+  const num = Number.parseInt(String(raw ?? fallback), 10);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.min(num, MAX_LIMIT);
+}
+
+function parseOffset(raw) {
+  const num = Number.parseInt(String(raw ?? 0), 10);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return num;
+}
+
+function isUuid(value) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    String(value || "")
+  );
+}
+
+function createAnonClient(config) {
+  return createClient(config.url, config.key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+function createAuthedClient(config, accessToken) {
+  return createClient(config.url, config.key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+    global: {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    },
+  });
+}
+
+async function resolveSession(req, res, config) {
+  const cookies = parseCookies(req);
+  const accessToken = cookies[ACCESS_COOKIE];
+  const refreshToken = cookies[REFRESH_COOKIE];
+
+  if (!accessToken && !refreshToken) {
+    return null;
+  }
+
+  const baseClient = createAnonClient(config);
+
+  if (accessToken) {
+    const { data, error } = await baseClient.auth.getUser(accessToken);
+    if (!error && data?.user) {
+      const authed = createAuthedClient(config, accessToken);
+      const { data: profile } = await authed
+        .from("profiles")
+        .select(PROFILE_COLS)
+        .eq("id", data.user.id)
+        .maybeSingle();
+
+      if (!profile || !VALID_ROLES.has(profile.role)) {
+        return { user: data.user, profile: null, supabase: authed };
+      }
+      return { user: data.user, profile, supabase: authed };
+    }
+  }
+
+  if (refreshToken) {
+    const { data: refreshed, error: refreshErr } =
+      await baseClient.auth.refreshSession({ refresh_token: refreshToken });
+    if (!refreshErr && refreshed?.session?.access_token && refreshed.user) {
+      setSessionCookies(res, refreshed.session);
+      const authed = createAuthedClient(config, refreshed.session.access_token);
+      const { data: profile } = await authed
+        .from("profiles")
+        .select(PROFILE_COLS)
+        .eq("id", refreshed.user.id)
+        .maybeSingle();
+
+      if (!profile || !VALID_ROLES.has(profile.role)) {
+        return { user: refreshed.user, profile: null, supabase: authed };
+      }
+      return { user: refreshed.user, profile, supabase: authed };
+    }
+  }
+
+  clearSessionCookies(res);
+  return null;
+}
+
+async function requireAuth(req, res, config) {
+  const ctx = await resolveSession(req, res, config);
+  if (!ctx?.user) {
+    sendJson(res, 401, { error: "Sesi berakhir atau tidak terautentikasi." });
+    return null;
+  }
+  if (!ctx.profile) {
+    sendJson(res, 403, { error: "Profil pengguna tidak memiliki role yang valid." });
+    return null;
+  }
+  return ctx;
+}
+
+function normalizeCustomerRow(row) {
+  return {
+    ...row,
+    vehicle: Array.isArray(row.vehicles) ? row.vehicles[0] || {} : {},
+    payment: Array.isArray(row.payments) ? row.payments[0] || {} : {},
+  };
+}
+
+function pickRelatedPayload(values, allowedKeys) {
+  const out = {};
+  if (!values || typeof values !== "object") return out;
+  for (const key of allowedKeys) {
+    if (key in values) {
+      out[key] = values[key] === "" ? null : values[key];
+    }
+  }
+  return out;
+}
+
+const VEHICLE_ALLOWED = [
+  "model",
+  "variant",
+  "color",
+  "year",
+  "vin",
+  "engine_no",
+  "spk_no",
+];
+const PAYMENT_ALLOWED = [
+  "price",
+  "discount",
+  "down_payment",
+  "payment_method",
+  "leasing",
+  "receipt_no",
+];
+
+async function upsertRelated(supabase, table, customerId, values, allowedKeys) {
+  const clean = pickRelatedPayload(values, allowedKeys);
+  if (!Object.values(clean).some((v) => v !== null && v !== undefined && v !== "")) {
+    return;
+  }
+  const { data: existing, error: readErr } = await supabase
+    .from(table)
+    .select("id")
+    .eq("customer_id", customerId)
+    .limit(1);
+  if (readErr) throw readErr;
+
+  if (existing?.length) {
+    const { error } = await supabase
+      .from(table)
+      .update(clean)
+      .eq("id", existing[0].id);
+    if (error) throw error;
+  } else {
+    const { error } = await supabase
+      .from(table)
+      .insert({ ...clean, customer_id: customerId });
+    if (error) throw error;
+  }
+}
+
+export function registerApiMiddleware(middlewares, env = {}) {
+  const supabaseUrl =
+    env.SUPABASE_URL ||
+    process.env.SUPABASE_URL ||
+    env.VITE_SUPABASE_URL ||
+    process.env.VITE_SUPABASE_URL ||
+    "";
+  const supabaseKey =
+    env.SUPABASE_PUBLISHABLE_KEY ||
+    env.SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    "";
+
+  const config = {
+    url: supabaseUrl,
+    key: supabaseKey,
+    configured: Boolean(supabaseUrl && supabaseKey),
+  };
+
+  middlewares.use("/api", async (req, res, next) => {
+    // Biarkan endpoint lokal yang sudah ada di vite.config.js tetap ditangani
+    const reqUrl = new URL(req.url || "/", "http://localhost");
+    const pathname = reqUrl.pathname;
+
+    if (
+      pathname === "/docx-to-pdf" ||
+      pathname === "/ocr" ||
+      pathname === "/local-templates" ||
+      pathname.startsWith("/local-templates/")
+    ) {
+      next();
+      return;
+    }
+
+    const isLogin = pathname === "/auth/login";
+    if (!checkRateLimit(req, isLogin ? "login" : "api", isLogin ? 15 : 120)) {
+      sendJson(res, 429, { error: "Terlalu banyak permintaan. Coba lagi sebentar." });
+      return;
+    }
+
+    if (!config.configured) {
+      if (pathname === "/auth/session" && req.method === "GET") {
+        sendJson(res, 200, { authenticated: false, cloudConfigured: false });
+        return;
+      }
+      sendJson(res, 503, { error: "Layanan backend belum dikonfigurasi." });
+      return;
+    }
+
+    try {
+      // --- AUTH ROUTES ---
+      if (pathname === "/auth/session" && req.method === "GET") {
+        const ctx = await resolveSession(req, res, config);
+        if (!ctx?.user) {
+          sendJson(res, 200, { authenticated: false, cloudConfigured: true });
+          return;
+        }
+        sendJson(res, 200, {
+          authenticated: true,
+          cloudConfigured: true,
+          user: { id: ctx.user.id, email: ctx.user.email },
+          profile: ctx.profile,
+        });
+        return;
+      }
+
+      if (pathname === "/auth/login" && req.method === "POST") {
+        const body = await readJsonBody(req, 32 * 1024);
+        const rawIdentifier = String(body?.identifier || body?.email || "")
+          .trim()
+          .toLowerCase();
+        const password = String(body?.password || "");
+
+        if (!rawIdentifier || !password) {
+          sendJson(res, 400, { error: "Email/username dan password wajib diisi." });
+          return;
+        }
+
+        const loginEmail = rawIdentifier.includes("@")
+          ? rawIdentifier
+          : `${rawIdentifier}@mosamplas.local`;
+
+        const client = createAnonClient(config);
+        const { data, error } = await client.auth.signInWithPassword({
+          email: loginEmail,
+          password,
+        });
+
+        if (error || !data?.session || !data?.user) {
+          sendJson(res, 401, { error: "Email/username atau password salah." });
+          return;
+        }
+
+        const authed = createAuthedClient(config, data.session.access_token);
+        const { data: profile, error: profileErr } = await authed
+          .from("profiles")
+          .select(PROFILE_COLS)
+          .eq("id", data.user.id)
+          .maybeSingle();
+
+        if (profileErr || !profile || !VALID_ROLES.has(profile.role)) {
+          sendJson(res, 403, {
+            error: "Profil belum memiliki role yang valid. Hubungi administrator.",
+          });
+          return;
+        }
+
+        setSessionCookies(res, data.session);
+        sendJson(res, 200, {
+          authenticated: true,
+          cloudConfigured: true,
+          user: { id: data.user.id, email: data.user.email },
+          profile,
+        });
+        return;
+      }
+
+      if (pathname === "/auth/logout" && req.method === "POST") {
+        clearSessionCookies(res);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // Semua route di bawah wajib terautentikasi
+      const ctx = await requireAuth(req, res, config);
+      if (!ctx) return;
+
+      // --- CUSTOMERS ---
+      if (pathname === "/customers" && req.method === "GET") {
+        const limit = parseLimit(reqUrl.searchParams.get("limit"), MAX_LIMIT);
+        const offset = parseOffset(reqUrl.searchParams.get("offset"));
+        const { data, error } = await ctx.supabase
+          .from("customers")
+          .select(`${CUSTOMER_COLS}, vehicles(${VEHICLE_COLS}), payments(${PAYMENT_COLS})`)
+          .order("created_at", { ascending: false })
+          .range(offset, offset + limit - 1);
+
+        if (error) throw error;
+        sendJson(res, 200, {
+          items: (data || []).map(normalizeCustomerRow),
+        });
+        return;
+      }
+
+      if (pathname === "/customers" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        if (!String(body?.full_name || "").trim()) {
+          sendJson(res, 400, { error: "Nama pelanggan wajib diisi." });
+          return;
+        }
+
+        const customerPayload = {
+          full_name: String(body.full_name).trim(),
+          nik: body.nik || null,
+          birth_place: body.birth_place || null,
+          birth_date: body.birth_date || null,
+          occupation: body.occupation || null,
+          address: body.address || null,
+          phone: body.phone || null,
+          email: body.email || null,
+          sales_name: body.sales_name || ctx.profile.full_name || null,
+          created_by: ctx.user.id,
+        };
+
+        const { data: customer, error } = await ctx.supabase
+          .from("customers")
+          .insert(customerPayload)
+          .select(CUSTOMER_COLS)
+          .single();
+
+        if (error) throw error;
+        await upsertRelated(ctx.supabase, "vehicles", customer.id, body.vehicle, VEHICLE_ALLOWED);
+        await upsertRelated(ctx.supabase, "payments", customer.id, body.payment, PAYMENT_ALLOWED);
+
+        sendJson(res, 201, { item: customer });
+        return;
+      }
+
+      const customerMatch = pathname.match(/^\/customers\/([^/]+)$/);
+      if (customerMatch) {
+        const customerId = customerMatch[1];
+        if (!isUuid(customerId)) {
+          sendJson(res, 400, { error: "ID pelanggan tidak valid." });
+          return;
+        }
+
+        if (req.method === "PUT") {
+          const body = await readJsonBody(req);
+          if (!String(body?.full_name || "").trim()) {
+            sendJson(res, 400, { error: "Nama pelanggan wajib diisi." });
+            return;
+          }
+          const customerPayload = {
+            full_name: String(body.full_name).trim(),
+            nik: body.nik || null,
+            birth_place: body.birth_place || null,
+            birth_date: body.birth_date || null,
+            occupation: body.occupation || null,
+            address: body.address || null,
+            phone: body.phone || null,
+            email: body.email || null,
+            sales_name: body.sales_name || null,
+          };
+
+          const { data: customer, error } = await ctx.supabase
+            .from("customers")
+            .update(customerPayload)
+            .eq("id", customerId)
+            .select(CUSTOMER_COLS)
+            .maybeSingle();
+
+          if (error) throw error;
+          if (!customer) {
+            sendJson(res, 404, { error: "Data pelanggan tidak ditemukan atau akses ditolak." });
+            return;
+          }
+
+          await upsertRelated(ctx.supabase, "vehicles", customer.id, body.vehicle, VEHICLE_ALLOWED);
+          await upsertRelated(ctx.supabase, "payments", customer.id, body.payment, PAYMENT_ALLOWED);
+          sendJson(res, 200, { item: customer });
+          return;
+        }
+
+        if (req.method === "DELETE") {
+          const { data, error } = await ctx.supabase
+            .from("customers")
+            .delete()
+            .eq("id", customerId)
+            .select("id");
+
+          if (error) throw error;
+          if (!data?.length) {
+            sendJson(res, 404, {
+              error: "Data tidak terhapus atau Anda tidak memiliki izin.",
+            });
+            return;
+          }
+          sendJson(res, 200, { deletedId: data[0].id });
+          return;
+        }
+      }
+
+      // --- MOS DOCUMENTS ---
+      if (pathname === "/mos-documents" && req.method === "GET") {
+        const limit = parseLimit(reqUrl.searchParams.get("limit"), MAX_LIMIT);
+        const offset = parseOffset(reqUrl.searchParams.get("offset"));
+        const { data, error } = await ctx.supabase
+          .from("mos_generated_documents")
+          .select(MOS_DOC_COLS)
+          .order("created_at", { ascending: false })
+          .range(offset, offset + limit - 1);
+
+        if (error) throw error;
+        sendJson(res, 200, { items: data || [] });
+        return;
+      }
+
+      if (pathname === "/mos-documents" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        if (!body?.mos_template_id || !body?.template_name || !body?.applicant_name) {
+          sendJson(res, 400, { error: "Data dokumen MOS tidak lengkap." });
+          return;
+        }
+
+        let targetId = isUuid(body.id) ? body.id : null;
+        const spkNo = body.spk_no ? String(body.spk_no).trim() : null;
+
+        if (!targetId && spkNo) {
+          const { data: existing } = await ctx.supabase
+            .from("mos_generated_documents")
+            .select("id")
+            .eq("mos_template_id", body.mos_template_id)
+            .eq("spk_no", spkNo)
+            .limit(1);
+          if (existing?.length) {
+            targetId = existing[0].id;
+          }
+        }
+
+        const nextFormValues = { ...(body.form_values || {}) };
+        if (body.local_file_name) {
+          nextFormValues._local_file_name = body.local_file_name;
+        }
+
+        const rowPayload = {
+          mos_template_id: Number(body.mos_template_id),
+          template_name: String(body.template_name),
+          applicant_name: String(body.applicant_name),
+          spk_no: spkNo,
+          vehicle_info: body.vehicle_info || null,
+          sales_name: body.sales_name || ctx.profile.full_name || null,
+          form_values: nextFormValues,
+          form_fields: Array.isArray(body.form_fields) ? body.form_fields : [],
+          updated_at: new Date().toISOString(),
+        };
+
+        if (targetId) {
+          const { data, error } = await ctx.supabase
+            .from("mos_generated_documents")
+            .update(rowPayload)
+            .eq("id", targetId)
+            .select(MOS_DOC_COLS)
+            .maybeSingle();
+
+          if (error) throw error;
+          if (!data) {
+            sendJson(res, 403, { error: "Tidak memiliki izin mengubah dokumen ini." });
+            return;
+          }
+          sendJson(res, 200, { item: data });
+          return;
+        }
+
+        const { data, error } = await ctx.supabase
+          .from("mos_generated_documents")
+          .insert({
+            ...rowPayload,
+            created_by: ctx.user.id,
+          })
+          .select(MOS_DOC_COLS)
+          .single();
+
+        if (error) throw error;
+        sendJson(res, 201, { item: data });
+        return;
+      }
+
+      const mosDocMatch = pathname.match(/^\/mos-documents\/([^/]+)$/);
+      if (mosDocMatch && req.method === "DELETE") {
+        const docId = mosDocMatch[1];
+        if (!isUuid(docId)) {
+          sendJson(res, 400, { error: "ID dokumen tidak valid." });
+          return;
+        }
+        const { error } = await ctx.supabase
+          .from("mos_generated_documents")
+          .delete()
+          .eq("id", docId);
+        if (error) throw error;
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // --- ACTIVITY LOGS ---
+      if (pathname === "/activity-logs" && req.method === "GET") {
+        const limit = parseLimit(reqUrl.searchParams.get("limit"), MAX_LIMIT);
+        const { data, error } = await ctx.supabase
+          .from("sales_activity_logs")
+          .select(ACTIVITY_COLS)
+          .order("created_at", { ascending: false })
+          .limit(limit);
+
+        if (error) throw error;
+        sendJson(res, 200, { items: data || [] });
+        return;
+      }
+
+      if (pathname === "/activity-logs" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        if (!body?.action) {
+          sendJson(res, 400, { error: "Aksi aktivitas wajib diisi." });
+          return;
+        }
+
+        const { error } = await ctx.supabase.from("sales_activity_logs").insert({
+          user_id: ctx.user.id,
+          user_name: ctx.profile.full_name || body.user_name || null,
+          spv_id: ctx.profile.reports_to || body.spv_id || null,
+          action: String(body.action),
+          template_name: body.template_name || null,
+          applicant_name: body.applicant_name || null,
+          spk_no: body.spk_no || null,
+          details: body.details && typeof body.details === "object" ? body.details : {},
+        });
+
+        if (error) throw error;
+        sendJson(res, 201, { ok: true });
+        return;
+      }
+
+      // --- TEAM MEMBERS (for TeamActivityPage) ---
+      if (pathname === "/team-members" && req.method === "GET") {
+        const { data, error } = await ctx.supabase
+          .from("profiles")
+          .select(PROFILE_COLS)
+          .order("full_name", { ascending: true })
+          .limit(MAX_LIMIT);
+
+        if (error) throw error;
+        sendJson(res, 200, { items: data || [] });
+        return;
+      }
+
+      // --- USER MANAGEMENT ---
+      if (pathname === "/users" && req.method === "GET") {
+        if (!["admin", "manager", "sales_manager"].includes(ctx.profile.role)) {
+          sendJson(res, 403, { error: "Akses ditolak." });
+          return;
+        }
+        const { data, error } = await ctx.supabase.rpc("admin_list_users");
+        if (error) throw error;
+        sendJson(res, 200, { users: Array.isArray(data) ? data : [] });
+        return;
+      }
+
+      if (pathname === "/users" && req.method === "POST") {
+        if (!["admin", "manager", "sales_manager"].includes(ctx.profile.role)) {
+          sendJson(res, 403, { error: "Akses ditolak." });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const { data, error } = await ctx.supabase.rpc("admin_create_user", {
+          p_email: String(body?.email || ""),
+          p_password: String(body?.password || ""),
+          p_full_name: String(body?.full_name || ""),
+          p_role: String(body?.role || ""),
+          p_reports_to: body?.reports_to || null,
+        });
+        if (error) {
+          sendJson(res, 400, { error: error.message || "Gagal membuat akun pengguna." });
+          return;
+        }
+        sendJson(res, 201, data || { ok: true });
+        return;
+      }
+
+      sendJson(res, 404, { error: "Endpoint tidak ditemukan." });
+    } catch (err) {
+      const code = err?.message;
+      if (code === "PAYLOAD_TOO_LARGE") {
+        sendJson(res, 413, { error: "Ukuran payload terlalu besar." });
+        return;
+      }
+      if (code === "INVALID_JSON") {
+        sendJson(res, 400, { error: "Format JSON tidak valid." });
+        return;
+      }
+      console.error("[API Proxy Error]", err?.code || "", err?.message || err);
+      sendJson(res, 500, { error: "Terjadi kesalahan pada server." });
+    }
+  });
+}

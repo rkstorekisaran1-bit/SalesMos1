@@ -1,368 +1,176 @@
 import React, { useEffect, useState } from "react";
-import { supabase, isCloudConfigured } from "./lib/supabase.js";
+import { apiRequest, setCloudConfigured } from "./lib/apiClient.js";
 
-function AuthGate({ children }) {
+const roles = {
+  admin: "Administrator",
+  manager: "Manager",
+  sales_manager: "SPV / Supervisor",
+  sales_admin: "Sales Admin",
+  sales: "Sales Consultant"
+};
+
+export default function AuthGate({ children }) {
   const [session, setSession] = useState(null);
   const [profile, setProfile] = useState(null);
+  const [cloudReady, setCloudReady] = useState(true);
   const [loading, setLoading] = useState(true);
   const [loginLoading, setLoginLoading] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
 
-  // Memeriksa sesi pengguna
   useEffect(() => {
-    if (!isCloudConfigured || !supabase) {
-      setLoading(false);
-      return;
+    try {
+      localStorage.removeItem("csa_local_session_v1");
+      localStorage.removeItem("csa_local_users_v1");
+    } catch {
+      // Ignore storage errors
     }
 
     let active = true;
-
-    async function checkSession() {
-      const { data, error } = await supabase.auth.getSession();
-
-      if (!active) return;
-
-      if (error) {
-        setError(error.message);
-      }
-
-      setSession(data?.session ?? null);
-      setLoading(false);
-    }
-
-    checkSession();
-
-    const { data: authListener } =
-      supabase.auth.onAuthStateChange((event, newSession) => {
+    apiRequest("/api/auth/session")
+      .then((res) => {
         if (!active) return;
-
-        setSession(newSession);
-
-        if (!newSession) {
+        const configured = res?.cloudConfigured !== false;
+        setCloudReady(configured);
+        setCloudConfigured(configured);
+        if (res?.authenticated && res?.user) {
+          setSession({ user: res.user });
+          setProfile(res.profile || null);
+        } else {
+          setSession(null);
           setProfile(null);
         }
-
-        setError("");
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(err.message || "Gagal memeriksa sesi login.");
+        setSession(null);
+        setProfile(null);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
       });
 
     return () => {
       active = false;
-      authListener.subscription.unsubscribe();
     };
   }, []);
 
-  // Membaca profil pengguna
-  useEffect(() => {
-    if (!session?.user?.id || !supabase) {
-      setProfile(null);
-      return;
-    }
-
-    let active = true;
-
-    async function getProfile() {
-      setLoading(true);
-
-      const { data, error } = await supabase
-        .from("profiles")
-        .select("id, full_name, role")
-        .eq("id", session.user.id)
-        .maybeSingle();
-
-      if (!active) return;
-
-      if (error) {
-        setError("Gagal membaca profil: " + error.message);
-        setProfile(null);
-      } else {
-        setProfile(data);
-        setError("");
-      }
-
-      setLoading(false);
-    }
-
-    getProfile();
-
-    return () => {
-      active = false;
-    };
-  }, [session]);
-
-  // Login
   async function handleLogin(event) {
     event.preventDefault();
     setError("");
-
-    if (!supabase) {
-      setError("Koneksi Supabase belum tersedia.");
+    const rawIdentifier = email.trim().toLowerCase();
+    if (!rawIdentifier) {
+      setError("Masukkan email atau username.");
       return;
     }
 
     setLoginLoading(true);
-
     try {
-      const { error } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
-        password: password
+      const res = await apiRequest("/api/auth/login", {
+        method: "POST",
+        body: { identifier: rawIdentifier, password },
       });
-
-      if (error) {
-        setError("Login gagal: " + error.message);
-      }
-    } catch (err) {
-      setError("Terjadi kesalahan: " + err.message);
+      setSession({ user: res.user });
+      setProfile(res.profile || null);
+      setPassword("");
+    } catch (loginErr) {
+      setError(loginErr.message || "Login gagal.");
+    } finally {
+      setLoginLoading(false);
     }
-
-    setLoginLoading(false);
   }
 
-  // Logout
   async function handleLogout() {
-    const { error } = await supabase.auth.signOut();
-
-    if (error) {
-      setError("Logout gagal: " + error.message);
+    try {
+      await apiRequest("/api/auth/logout", { method: "POST" });
+    } catch {
+      // Ignore logout network errors
     }
-
     setSession(null);
     setProfile(null);
     setPassword("");
   }
 
-  const pageStyle = {
-    minHeight: "100vh",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    background: "#101820",
-    padding: "24px",
-    fontFamily: "Arial, sans-serif"
-  };
+  const page = { minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "#101820", padding: 24, fontFamily: "Arial,sans-serif" };
+  const card = { width: "100%", maxWidth: 420, background: "white", borderRadius: 14, padding: 36, boxShadow: "0 15px 45px rgba(0,0,0,.3)", boxSizing: "border-box" };
+  const input = { width: "100%", padding: 13, marginTop: 8, marginBottom: 18, border: "1px solid #ccc", borderRadius: 7, boxSizing: "border-box", fontSize: 15 };
+  const button = { width: "100%", padding: 14, background: "#c51f32", color: "white", border: 0, borderRadius: 7, fontWeight: "bold", cursor: "pointer" };
 
-  const cardStyle = {
-    width: "100%",
-    maxWidth: "420px",
-    background: "#ffffff",
-    borderRadius: "14px",
-    padding: "36px",
-    boxShadow: "0 15px 45px rgba(0,0,0,0.3)",
-    boxSizing: "border-box"
-  };
-
-  const inputStyle = {
-    width: "100%",
-    padding: "13px",
-    marginTop: "8px",
-    marginBottom: "18px",
-    border: "1px solid #ccc",
-    borderRadius: "7px",
-    boxSizing: "border-box",
-    fontSize: "15px"
-  };
-
-  const buttonStyle = {
-    width: "100%",
-    padding: "14px",
-    background: "#c51f32",
-    color: "#fff",
-    border: "none",
-    borderRadius: "7px",
-    fontSize: "15px",
-    fontWeight: "bold",
-    cursor: "pointer"
-  };
-
-  // Database belum dikonfigurasi
-  if (!isCloudConfigured || !supabase) {
+  if (!cloudReady) {
     return (
-      <div style={pageStyle}>
-        <div style={cardStyle}>
+      <div style={page}>
+        <div style={card}>
           <h2>CHERY SALES ADMIN</h2>
           <p>PT Medan Oriental Stars | Amplas</p>
           <p style={{ color: "#b00020" }}>
-            Koneksi Supabase belum dikonfigurasi.
-            Periksa file .env.
+            Koneksi Supabase belum dikonfigurasi. Periksa environment variables.
           </p>
         </div>
       </div>
     );
   }
 
-  // Memuat sesi atau profil
-  if (loading) {
-    return (
-      <div style={pageStyle}>
-        <p style={{ color: "#ffffff" }}>Memeriksa akun...</p>
-      </div>
-    );
-  }
+  if (loading) return <div style={page}><p style={{ color: "white" }}>Memeriksa akun...</p></div>;
 
-  // Halaman login
   if (!session) {
     return (
-      <div style={pageStyle}>
-        <div style={cardStyle}>
-          <div style={{ textAlign: "center", marginBottom: "28px" }}>
+      <div style={page}>
+        <div style={card}>
+          <div style={{ textAlign: "center", marginBottom: 28 }}>
             <h2>CHERY SALES ADMIN</h2>
-            <p style={{ color: "#666", fontSize: "13px" }}>
-              PT Medan Oriental Stars | Amplas
-            </p>
-            <div
-              style={{
-                width: "55px",
-                height: "4px",
-                background: "#c51f32",
-                margin: "20px auto",
-                borderRadius: "5px"
-              }}
-            />
+            <p style={{ color: "#666", fontSize: 13 }}>PT Medan Oriental Stars | Amplas</p>
+            <div style={{ width: 55, height: 4, background: "#c51f32", margin: "20px auto", borderRadius: 5 }} />
           </div>
-
-          <h3>Login Administrator</h3>
-          <p style={{ color: "#666", fontSize: "14px" }}>
-            Silakan masuk menggunakan akun yang terdaftar.
-          </p>
-
+          <h3>Login Pengguna MOS1</h3>
+          <p style={{ color: "#666", fontSize: 14 }}>Masuk menggunakan akun yang terdaftar di Supabase.</p>
           {error && (
-            <div
-              style={{
-                background: "#ffe8e8",
-                color: "#a00000",
-                padding: "12px",
-                borderRadius: "7px",
-                marginBottom: "16px",
-                fontSize: "13px"
-              }}
-            >
+            <div style={{ background: "#ffe8e8", color: "#a00000", padding: 12, borderRadius: 7, marginBottom: 16, fontSize: 13 }}>
               {error}
             </div>
           )}
-
           <form onSubmit={handleLogin}>
-            <label>Email</label>
+            <label>Email / Username</label>
             <input
-              type="email"
+              type="text"
               value={email}
-              onChange={(event) => setEmail(event.target.value)}
-              placeholder="Masukkan email"
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="Masukkan email atau username (mis. alex)"
+              autoComplete="username"
               required
-              style={inputStyle}
+              style={input}
             />
-
             <label>Password</label>
-            <input
-              type="password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              placeholder="Masukkan password"
-              required
-              style={inputStyle}
-            />
-
-            <button
-              type="submit"
-              disabled={loginLoading}
-              style={{
-                ...buttonStyle,
-                opacity: loginLoading ? 0.7 : 1
-              }}
-            >
+            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Masukkan password" required style={input} />
+            <button type="submit" disabled={loginLoading} style={{ ...button, opacity: loginLoading ? 0.7 : 1 }}>
               {loginLoading ? "MEMPROSES..." : "MASUK"}
             </button>
           </form>
-
-          <p
-            style={{
-              textAlign: "center",
-              color: "#888",
-              fontSize: "12px",
-              marginTop: "25px"
-            }}
-          >
-            Chery Sales Administration System
+          <p style={{ textAlign: "center", color: "#888", fontSize: 12, marginTop: 25 }}>
+            MOS1 Integrated Management System
           </p>
         </div>
       </div>
     );
   }
 
-  // Profil tidak ditemukan atau gagal dibaca
   if (!profile) {
     return (
-      <div style={pageStyle}>
-        <div style={cardStyle}>
-          <h3>Profil belum dapat diakses</h3>
-          <p>Akun berhasil login, tetapi profil belum tersedia.</p>
-
-          {error && (
-            <p style={{ color: "#b00020" }}>{error}</p>
-          )}
-
-          <button onClick={handleLogout} style={buttonStyle}>
-            KELUAR
-          </button>
+      <div style={page}>
+        <div style={card}>
+          <h3>Profil pengguna belum tersedia</h3>
+          <p>{error || "Akun berhasil login, tetapi belum memiliki profil dan role di tabel profiles."}</p>
+          <button onClick={handleLogout} style={button}>KELUAR</button>
         </div>
       </div>
     );
   }
 
-  // Hak akses admin
-  if (profile.role !== "admin") {
-    return (
-      <div style={pageStyle}>
-        <div style={cardStyle}>
-          <h3>Akses Ditolak</h3>
-          <p>Akun Anda belum memiliki hak akses administrator.</p>
-
-          <button onClick={handleLogout} style={buttonStyle}>
-            KELUAR
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  // Dashboard administrator
-  return (
-    <>
-      <div
-        style={{
-          background: "#17232d",
-          color: "#ffffff",
-          padding: "10px 20px",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: "12px",
-          flexWrap: "wrap",
-          fontSize: "13px"
-        }}
-      >
-        <span>
-          Administrator: {profile.full_name || session.user.email}
-        </span>
-
-        <button
-          onClick={handleLogout}
-          style={{
-            background: "#c51f32",
-            color: "#ffffff",
-            border: "none",
-            padding: "8px 16px",
-            borderRadius: "5px",
-            cursor: "pointer"
-          }}
-        >
-          Logout
-        </button>
-      </div>
-
-      {children}
-    </>
-  );
+  return React.cloneElement(children, {
+    profile,
+    session,
+    onLogout: handleLogout,
+    roleLabel: roles[profile.role],
+  });
 }
-
-export default AuthGate;
