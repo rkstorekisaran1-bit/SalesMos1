@@ -44,7 +44,7 @@ export default function MosDocGeneratorPage({
 }) {
   const userId = profile?.id || session?.user?.id || "default";
 
-  const [templateSource, setTemplateSource] = useState("op"); // "op" | "local"
+  const [templateSource, setTemplateSource] = useState("local"); // "local" | "op"
   const [templates, setTemplates] = useState([]);
   const [localTemplates, setLocalTemplates] = useState([]);
   const [uploadingTemplate, setUploadingTemplate] = useState(false);
@@ -174,7 +174,6 @@ export default function MosDocGeneratorPage({
   }
 
   useEffect(() => {
-    loadTemplates(0, "", pageSize);
     loadLocalTemplatesList();
     const creds = getSavedOpCredentials(userId);
     if (creds.username && creds.password && spkRows.length === 0) {
@@ -434,25 +433,42 @@ export default function MosDocGeneratorPage({
     runAutoOcr(file, "ktp", "so", url);
   }
 
+  const REQUIRED_FIELD_IDS = new Set([
+    "name",
+    "id_number",
+    "address",
+    "car_license_name",
+    "spk_no",
+    "city",
+    "today",
+  ]);
+
   function validateFormBeforeSave() {
     if (!activeGenerator) return [];
     const issues = [];
-    const fieldIds = new Set(activeGenerator.params.map((p) => p.id));
+    const fieldMap = new Map(activeGenerator.params.map((p) => [p.id, p]));
 
-    if (fieldIds.has("name") && !String(formValues.name || "").trim()) {
-      issues.push("Nama belum diisi.");
-    }
-    if (fieldIds.has("id_number")) {
-      const nik = String(formValues.id_number || "").replace(/\D/g, "");
-      if (!nik) {
-        issues.push("No. KTP / NIK belum diisi.");
-      } else if (nik.length !== 16) {
-        issues.push(`No. KTP / NIK harus 16 digit (saat ini ${nik.length} digit).`);
+    for (const reqId of REQUIRED_FIELD_IDS) {
+      if (!fieldMap.has(reqId)) continue;
+      const fieldMeta = fieldMap.get(reqId);
+      const label = fieldMeta?.label || reqId;
+      const rawVal = String(formValues[reqId] ?? "").trim();
+
+      if (reqId === "id_number") {
+        const nik = rawVal.replace(/\D/g, "");
+        if (!nik) {
+          issues.push(`${label} wajib diisi (16 digit angka).`);
+        } else if (nik.length !== 16) {
+          issues.push(`${label} harus tepat 16 digit angka (saat ini ${nik.length} digit).`);
+        }
+        continue;
+      }
+
+      if (!rawVal) {
+        issues.push(`${label} wajib diisi.`);
       }
     }
-    if (fieldIds.has("address") && !String(formValues.address || "").trim()) {
-      issues.push("Alamat belum diisi.");
-    }
+
     return issues;
   }
 
@@ -667,41 +683,13 @@ export default function MosDocGeneratorPage({
               <button
                 type="button"
                 className="secondary"
-                onClick={() =>
-                  templateSource === "local"
-                    ? loadLocalTemplatesList()
-                    : loadTemplates(page, search, pageSize)
-                }
+                onClick={() => loadLocalTemplatesList()}
                 disabled={loadingList}
               >
                 <RefreshCw size={15} />
                 Refresh
               </button>
             </div>
-          </div>
-
-          <div className="btn-row" style={{ marginTop: 0, marginBottom: 14 }}>
-            <button
-              type="button"
-              className={templateSource === "op" ? "primary" : "secondary"}
-              onClick={() => {
-                setTemplateSource("op");
-                setPage(0);
-              }}
-            >
-              Template OP
-            </button>
-            <button
-              type="button"
-              className={templateSource === "local" ? "primary" : "secondary"}
-              onClick={() => {
-                setTemplateSource("local");
-                setPage(0);
-                loadLocalTemplatesList();
-              }}
-            >
-              Template Sendiri ({localTemplates.length})
-            </button>
           </div>
 
           <form
@@ -1030,22 +1018,59 @@ export default function MosDocGeneratorPage({
               </div>
 
               <div style={{ maxHeight: 520, overflowY: "auto", paddingRight: 4 }}>
-                {activeGenerator.params.map((field) => (
-                  <div className="field" key={field.id}>
-                    <label>{field.label || field.id}</label>
-                    <input
-                      type={field.type === "date" ? "date" : "text"}
-                      value={formValues[field.id] ?? ""}
-                      onChange={(e) =>
-                        setFormValues((prev) => ({
-                          ...prev,
-                          [field.id]: e.target.value,
-                        }))
-                      }
-                      placeholder={`Masukkan ${field.label || field.id}`}
-                    />
-                  </div>
-                ))}
+                {activeGenerator.params.map((field) => {
+                  const isNikField = field.id === "id_number";
+                  const isRequired = REQUIRED_FIELD_IDS.has(field.id);
+                  const currentValue = String(formValues[field.id] ?? "");
+
+                  return (
+                    <div className="field" key={field.id}>
+                      <label>
+                        {field.label || field.id}
+                        {isRequired && (
+                          <span style={{ color: "#c51f32", marginLeft: 4 }}>*</span>
+                        )}
+                        {isNikField && (
+                          <span
+                            style={{
+                              marginLeft: 8,
+                              fontSize: 11,
+                              color:
+                                currentValue.replace(/\D/g, "").length === 16
+                                  ? "#15803d"
+                                  : "#b45309",
+                            }}
+                          >
+                            ({currentValue.replace(/\D/g, "").length}/16 digit)
+                          </span>
+                        )}
+                      </label>
+                      <input
+                        type={field.type === "date" ? "date" : "text"}
+                        inputMode={isNikField ? "numeric" : undefined}
+                        maxLength={isNikField ? 16 : undefined}
+                        minLength={isNikField ? 16 : undefined}
+                        pattern={isNikField ? "\\d{16}" : undefined}
+                        required={isRequired}
+                        value={currentValue}
+                        onChange={(e) => {
+                          const nextVal = isNikField
+                            ? e.target.value.replace(/\D/g, "").slice(0, 16)
+                            : e.target.value;
+                          setFormValues((prev) => ({
+                            ...prev,
+                            [field.id]: nextVal,
+                          }));
+                        }}
+                        placeholder={
+                          isNikField
+                            ? "Masukkan 16 digit angka NIK KTP"
+                            : `Masukkan ${field.label || field.id}`
+                        }
+                      />
+                    </div>
+                  );
+                })}
               </div>
 
               <div className="btn-row">
