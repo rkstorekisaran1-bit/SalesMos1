@@ -400,11 +400,10 @@ function escapeHtml(text = "") {
 
 function buildTemplateRenderData(doc) {
   const values = { ...(doc?.form_values || {}) };
-  if (values.today) {
-    values.today = formatIndoDate(values.today);
-  }
-  if (values.transaction_date) {
-    values.transaction_date = formatIndoDate(values.transaction_date);
+  for (const [key, val] of Object.entries(values)) {
+    if (typeof val === "string" && /^\d{4}-\d{2}-\d{2}$/.test(val.trim())) {
+      values[key] = formatIndoDate(val.trim());
+    }
   }
 
   return {
@@ -432,16 +431,21 @@ async function renderFilledDocxInPrintWindow(matchedFile, doc) {
   <meta charset="utf-8" />
   <title>${escapeHtml(doc?.template_name || "Dokumen")} - ${escapeHtml(doc?.applicant_name || "")}</title>
   <style>
+    @page {
+      size: A4;
+      margin: 0;
+    }
     body { margin: 0; background: #f1f5f9; font-family: Arial, sans-serif; }
     .docx-toolbar { position: sticky; top: 0; z-index: 20; display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 18px; background: #111827; color: #fff; font-size: 13px; }
     .docx-toolbar button { border: 0; border-radius: 6px; padding: 7px 14px; font-weight: 700; cursor: pointer; background: #c9a45c; color: #111827; }
     #docx-status { padding: 32px; text-align: center; color: #475569; font-size: 14px; }
     #docx-container .docx-wrapper { background: #f1f5f9; padding: 16px; }
     @media print {
-      body { background: #fff !important; }
+      html, body { background: #fff !important; margin: 0 !important; padding: 0 !important; }
       .docx-toolbar, #docx-status { display: none !important; }
       #docx-container .docx-wrapper { background: #fff !important; padding: 0 !important; }
-      #docx-container section.docx { box-shadow: none !important; margin: 0 auto !important; }
+      #docx-container section.docx { box-shadow: none !important; margin: 0 auto !important; page-break-after: always; }
+      #docx-container section.docx:last-child { page-break-after: auto; }
     }
   </style>
 </head>
@@ -491,6 +495,9 @@ async function renderFilledDocxInPrintWindow(matchedFile, doc) {
         breakPages: true,
         ignoreWidth: false,
         ignoreHeight: false,
+        ignoreLastRenderedPageBreak: false,
+        experimental: true,
+        useBase64URL: true,
       });
     }
     if (statusEl) statusEl.remove();

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import https from "node:https";
 import PizZip from "pizzip";
 import Docxtemplater from "docxtemplater";
 import { createClient } from "@supabase/supabase-js";
@@ -360,7 +361,92 @@ function resolveConfig(env = {}) {
     url: supabaseUrl,
     key: supabaseKey,
     configured: Boolean(supabaseUrl && supabaseKey),
+    crmAccount: String(env.CRM_Account || process.env.CRM_Account || "").trim(),
+    crmPwd: String(env.CRM_PWD || process.env.CRM_PWD || "").trim(),
   };
+}
+
+let cachedCrmAuth = { cookie: "", token: "" };
+
+function requestCrmHttps({ path: targetPath, method = "GET", headers = {}, body = "" }) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        hostname: "103.160.12.43",
+        port: 443,
+        path: targetPath,
+        method,
+        headers: {
+          host: "103.160.12.43",
+          origin: "https://103.160.12.43",
+          referer: "https://103.160.12.43/crm-mos/",
+          ...headers,
+          ...(body ? { "content-length": String(Buffer.byteLength(body)) } : {}),
+        },
+        rejectUnauthorized: false,
+        timeout: 20000,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode || 502,
+            headers: res.headers,
+            text: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      }
+    );
+    req.on("timeout", () => req.destroy(new Error("CRM_TIMEOUT")));
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+async function loginCrmServer(config) {
+  if (!config.crmAccount || !config.crmPwd) {
+    throw new Error("CRM_ENV_MISSING");
+  }
+  const payload = JSON.stringify({
+    username: config.crmAccount,
+    password: config.crmPwd,
+  });
+  const res = await requestCrmHttps({
+    path: "/crm-mos/api.php?r=authn",
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: payload,
+  });
+
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`CRM_AUTH_FAILED_${res.status}`);
+  }
+
+  const setCookies = res.headers["set-cookie"];
+  if (Array.isArray(setCookies) && setCookies.length > 0) {
+    cachedCrmAuth.cookie = setCookies
+      .map((c) => c.split(";")[0].trim())
+      .filter(Boolean)
+      .join("; ");
+  }
+
+  try {
+    const parsed = JSON.parse(res.text || "{}");
+    const token =
+      parsed?.token ||
+      parsed?.access_token ||
+      parsed?.jwt ||
+      parsed?.data?.token ||
+      "";
+    if (token) cachedCrmAuth.token = String(token);
+  } catch {
+    // Cookie-only auth is fine
+  }
 }
 
 function extractDocxTags(buffer) {
@@ -453,11 +539,18 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
           return;
         }
 
-        const loginEmail = rawIdentifier.includes("@")
-          ? rawIdentifier
-          : `${rawIdentifier}@mosamplas.local`;
-
         const client = createAnonClient(config);
+        let loginEmail = rawIdentifier;
+        if (!rawIdentifier.includes("@")) {
+          const { data: resolvedEmail } = await client.rpc("resolve_login_email", {
+            p_identifier: rawIdentifier,
+          });
+          loginEmail =
+            typeof resolvedEmail === "string" && resolvedEmail.includes("@")
+              ? resolvedEmail
+              : `${rawIdentifier}@mosamplas.local`;
+        }
+
         const { data, error } = await client.auth.signInWithPassword({
           email: loginEmail,
           password,
@@ -471,7 +564,7 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
         const authed = createAuthedClient(config, data.session.access_token);
         const { data: profile, error: profileErr } = await authed
           .from("profiles")
-          .select(PROFILE_COLS)
+          .select(`${PROFILE_COLS}, is_active`)
           .eq("id", data.user.id)
           .maybeSingle();
 
@@ -481,6 +574,18 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
           });
           return;
         }
+
+        if (profile.is_active === false) {
+          sendJson(res, 403, {
+            error: "Akun Anda dinonaktifkan. Hubungi administrator.",
+          });
+          return;
+        }
+
+        await authed
+          .from("profiles")
+          .update({ last_login_at: new Date().toISOString() })
+          .eq("id", data.user.id);
 
         setSessionCookies(res, data.session);
         sendJson(res, 200, {
@@ -501,6 +606,88 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
       // Semua route di bawah wajib terautentikasi
       const ctx = await requireAuth(req, res, config);
       if (!ctx) return;
+
+      // --- CRM SO VALIDATION (Server-side dengan CRM_Account & CRM_PWD) ---
+      if (pathname === "/crm/so-validation" && req.method === "GET") {
+        const soNumber = String(reqUrl.searchParams.get("soNumber") || "")
+          .trim()
+          .toUpperCase();
+        if (!soNumber.startsWith("AM") || soNumber.length < 3) {
+          sendJson(res, 400, {
+            error: "Kode SPK wajib diawali 'AM' (contoh: AM260349).",
+          });
+          return;
+        }
+        if (!config.crmAccount || !config.crmPwd) {
+          sendJson(res, 503, {
+            error: "Kredensial CRM_Account / CRM_PWD belum dikonfigurasi di server.",
+          });
+          return;
+        }
+
+        const pParam = encodeURIComponent(
+          JSON.stringify({ datasource: "MEDAN", soNumber })
+        );
+        const crmPath = `/crm-mos/api.php?r=so-validations&p=${pParam}`;
+
+        const callSoValidation = () =>
+          requestCrmHttps({
+            path: crmPath,
+            method: "GET",
+            headers: {
+              Accept: "application/json",
+              ...(cachedCrmAuth.cookie ? { Cookie: cachedCrmAuth.cookie } : {}),
+              ...(cachedCrmAuth.token
+                ? { Authorization: `Bearer ${cachedCrmAuth.token}` }
+                : {}),
+            },
+          });
+
+        if (!cachedCrmAuth.cookie && !cachedCrmAuth.token) {
+          await loginCrmServer(config);
+        }
+
+        let crmRes = await callSoValidation();
+        let parsed = null;
+        try {
+          parsed = JSON.parse(crmRes.text || "{}");
+        } catch {
+          parsed = null;
+        }
+
+        if (
+          crmRes.status === 401 ||
+          crmRes.status === 403 ||
+          !parsed ||
+          !Array.isArray(parsed.records)
+        ) {
+          await loginCrmServer(config);
+          crmRes = await callSoValidation();
+          try {
+            parsed = JSON.parse(crmRes.text || "{}");
+          } catch {
+            parsed = null;
+          }
+        }
+
+        if (crmRes.status < 200 || crmRes.status >= 300 || !parsed) {
+          sendJson(res, 502, {
+            error: "Gagal mengambil data CRM dari server MOS.",
+          });
+          return;
+        }
+
+        const records = Array.isArray(parsed.records) ? parsed.records : [];
+        if (records.length === 0) {
+          sendJson(res, 404, {
+            error: `Data CRM untuk SPK ${soNumber} tidak ditemukan.`,
+          });
+          return;
+        }
+
+        sendJson(res, 200, { soNumber, record: records[0] });
+        return;
+      }
 
       // --- RAPID OCR PROXY (untuk Vercel -> RapidOCR service eksternal gratis) ---
       if (pathname === "/ocr-ktp" && req.method === "POST") {
@@ -904,12 +1091,106 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
           p_full_name: String(body?.full_name || ""),
           p_role: String(body?.role || ""),
           p_reports_to: body?.reports_to || null,
+          p_username: body?.username ? String(body.username) : null,
+          p_initials: body?.initials ? String(body.initials) : null,
+          p_dms_sales_code: body?.dms_sales_code ? String(body.dms_sales_code) : null,
+          p_phone: body?.phone ? String(body.phone) : null,
+          p_is_active: body?.is_active !== false,
         });
         if (error) {
           sendJson(res, 400, { error: error.message || "Gagal membuat akun pengguna." });
           return;
         }
         sendJson(res, 201, data || { ok: true });
+        return;
+      }
+
+      if (pathname === "/users/import" && req.method === "POST") {
+        if (!["admin", "manager", "sales_manager"].includes(ctx.profile.role)) {
+          sendJson(res, 403, { error: "Akses ditolak." });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const rows = Array.isArray(body?.rows) ? body.rows.slice(0, 100) : [];
+        if (rows.length === 0) {
+          sendJson(res, 400, { error: "Tidak ada baris data pengguna untuk diimpor." });
+          return;
+        }
+
+        const { data: existingList } = await ctx.supabase.rpc("admin_list_users");
+        const existingUsers = Array.isArray(existingList) ? existingList : [];
+        const supervisorLookup = new Map();
+        for (const u of existingUsers) {
+          for (const key of [u.full_name, u.username, u.initials, u.email]) {
+            const norm = String(key || "").trim().toLowerCase();
+            if (norm) supervisorLookup.set(norm, u.id);
+          }
+        }
+
+        const mapImportedRole = (raw) => {
+          const val = String(raw || "").trim().toLowerCase();
+          if (val === "admin" || val === "administrator") return "admin";
+          if (val === "manager") return "manager";
+          if (val === "spv" || val === "supervisor" || val === "sales_manager" || val === "sales manager") return "sales_manager";
+          if (val === "sales_admin" || val === "sales admin") return "sales_admin";
+          return "sales";
+        };
+
+        let importedCount = 0;
+        const errors = [];
+
+        for (let i = 0; i < rows.length; i += 1) {
+          const r = rows[i] || {};
+          const fullName = String(r.full_name || "").trim();
+          const username = String(r.username || "").trim();
+          const email = String(r.email || "").trim() || (username ? `${username}@mosamplas.local` : "");
+          const password = String(r.password || "CheryMos123!");
+          const role = mapImportedRole(r.role);
+          const atasanKey = String(r.supervisor || r.reports_to || "").trim().toLowerCase();
+          const reportsTo =
+            role === "sales"
+              ? ctx.profile.role === "sales_manager"
+                ? ctx.user.id
+                : supervisorLookup.get(atasanKey) || null
+              : null;
+          const activeRaw = String(r.is_active ?? "Ya").trim().toLowerCase();
+          const isActive = !["tidak", "no", "false", "0", "nonaktif"].includes(activeRaw);
+
+          const { data: created, error: createErr } = await ctx.supabase.rpc(
+            "admin_create_user",
+            {
+              p_email: email,
+              p_password: password,
+              p_full_name: fullName,
+              p_role: role,
+              p_reports_to: reportsTo,
+              p_username: username || null,
+              p_initials: r.initials ? String(r.initials).trim() : null,
+              p_dms_sales_code: r.dms_sales_code ? String(r.dms_sales_code).trim() : null,
+              p_phone: r.phone ? String(r.phone).trim() : null,
+              p_is_active: isActive,
+            }
+          );
+
+          if (createErr) {
+            errors.push(`Baris ${i + 1} (${fullName || email}): ${createErr.message}`);
+          } else {
+            importedCount += 1;
+            const createdUser = created?.user;
+            if (createdUser?.id) {
+              for (const k of [createdUser.full_name, createdUser.username, createdUser.initials, createdUser.email]) {
+                const norm = String(k || "").trim().toLowerCase();
+                if (norm) supervisorLookup.set(norm, createdUser.id);
+              }
+            }
+          }
+        }
+
+        sendJson(res, 200, {
+          importedCount,
+          failedCount: errors.length,
+          errors: errors.slice(0, 20),
+        });
         return;
       }
 

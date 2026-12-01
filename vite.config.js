@@ -574,6 +574,27 @@ export default defineConfig(({ mode }) => {
           });
         },
       },
+      "/crm-mos-proxy": {
+        target: "https://103.160.12.43",
+        changeOrigin: true,
+        secure: false,
+        rewrite: (pathStr) => pathStr.replace(/^\/crm-mos-proxy/, "/crm-mos"),
+        cookieDomainRewrite: "",
+        configure: (proxy) => {
+          proxy.on("proxyReq", (proxyReq) => {
+            proxyReq.setHeader("origin", "https://103.160.12.43");
+            proxyReq.setHeader("referer", "https://103.160.12.43/crm-mos/");
+          });
+          proxy.on("proxyRes", (proxyRes) => {
+            const setCookie = proxyRes.headers["set-cookie"];
+            if (Array.isArray(setCookie)) {
+              proxyRes.headers["set-cookie"] = setCookie.map((cookie) =>
+                cookie.replace(/;\s*secure/gi, "")
+              );
+            }
+          });
+        },
+      },
     },
   },
   };

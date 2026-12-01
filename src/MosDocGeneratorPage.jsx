@@ -32,6 +32,11 @@ import { getSavedDefaultCity, getSavedOpCredentials, loginToMos } from "./lib/op
 import { fetchSpkWithAutoLogin } from "./lib/spkApi.js";
 import { runOcrScan } from "./lib/ocrParser.js";
 import { logSalesActivity } from "./lib/activityLog.js";
+import {
+  assertAmSpkCode,
+  fetchCrmSoValidation,
+  normalizeAmSpkCode,
+} from "./lib/crmSpkApi.js";
 
 export default function MosDocGeneratorPage({
   profile,
@@ -71,6 +76,9 @@ export default function MosDocGeneratorPage({
   const [showSpkPicker, setShowSpkPicker] = useState(false);
   const [spkSearch, setSpkSearch] = useState("");
   const [loadingSpkList, setLoadingSpkList] = useState(false);
+  const [loadingCrm, setLoadingCrm] = useState(false);
+  const [crmDataBySpk, setCrmDataBySpk] = useState({});
+  const [activeCrmRecord, setActiveCrmRecord] = useState(null);
 
   const [sidePreview, setSidePreview] = useState(null); // { label, url }
   const [sidePreviewError, setSidePreviewError] = useState(false);
@@ -92,14 +100,18 @@ export default function MosDocGeneratorPage({
   }, [selectedSpk, spkHeaders]);
 
   const filteredSpkRows = useMemo(() => {
+    const amRows = spkRows.filter((row) => {
+      const code = normalizeAmSpkCode(extractSpkSummary(spkHeaders, row.cells).spkNo);
+      return code.startsWith("AM");
+    });
     const q = spkSearch.trim().toLowerCase();
-    if (!q) return spkRows;
-    return spkRows.filter(
+    if (!q) return amRows;
+    return amRows.filter(
       (row) =>
         row.sources?.some((s) => s.toLowerCase().includes(q)) ||
         row.cells?.some((c) => String(c || "").toLowerCase().includes(q))
     );
-  }, [spkRows, spkSearch]);
+  }, [spkRows, spkHeaders, spkSearch]);
 
   async function loadSpkDirectly() {
     setLoadingSpkList(true);
@@ -284,17 +296,54 @@ export default function MosDocGeneratorPage({
     "documents_receiver_address",
   ]);
 
-  function buildMappedValues(params, spkRow = selectedSpk) {
+  function buildMappedValues(params, spkRow = selectedSpk, crmOverride = null) {
     const mapped = mapSpkToParams(
       spkHeaders,
       spkRow?.cells || [],
       params,
       profile?.full_name || ""
     );
+    const spkSummary = spkRow ? extractSpkSummary(spkHeaders, spkRow.cells) : null;
+    const spkCode = normalizeAmSpkCode(spkSummary?.spkNo || activeCrmRecord?.soNumber || "");
+    const crmFields = crmOverride || (spkCode ? crmDataBySpk[spkCode]?.mappedFields : null);
+    if (crmFields) {
+      for (const p of params || []) {
+        if (crmFields[p.id]) {
+          mapped[p.id] = crmFields[p.id];
+        }
+      }
+    }
     if ("city" in mapped && !mapped.city) {
       mapped.city = getSavedDefaultCity(userId);
     }
     return mapped;
+  }
+
+  async function loadCrmAndApply(rawCode, spkRow = selectedSpk) {
+    setError("");
+    setNotice("");
+    let validCode = "";
+    try {
+      validCode = assertAmSpkCode(rawCode);
+    } catch (err) {
+      setError(err.message);
+      return null;
+    }
+
+    setLoadingCrm(true);
+    try {
+      const crmRes = await fetchCrmSoValidation(validCode);
+      setCrmDataBySpk((prev) => ({ ...prev, [validCode]: crmRes }));
+      setActiveCrmRecord(crmRes);
+      applySpkToCurrentForm(spkRow, activeGenerator?.params, crmRes.mappedFields);
+      setNotice(`Data CRM untuk SPK ${validCode} berhasil dimuat & diterapkan ke form.`);
+      return crmRes;
+    } catch (err) {
+      setError(err?.message || `Gagal mengambil data CRM untuk ${validCode}.`);
+      return null;
+    } finally {
+      setLoadingCrm(false);
+    }
   }
 
   function handleSelectLocalTemplate(item) {
@@ -386,15 +435,15 @@ export default function MosDocGeneratorPage({
     );
   }
 
-  function applySpkToCurrentForm(spkRow, params = activeGenerator?.params) {
+  function applySpkToCurrentForm(spkRow, params = activeGenerator?.params, crmOverride = null) {
     if (!params?.length) return;
-    const mapped = buildMappedValues(params, spkRow);
+    const mapped = buildMappedValues(params, spkRow, crmOverride);
     setFormValues(mapped);
     if (batchForms.length > 0) {
       setBatchForms((prev) =>
         prev.map((item) => ({
           ...item,
-          values: buildMappedValues(item.params, spkRow),
+          values: buildMappedValues(item.params, spkRow, crmOverride),
         }))
       );
     }
@@ -752,44 +801,59 @@ export default function MosDocGeneratorPage({
         <div className="panelhead">
           <div>
             <h3>Data SPK Terpilih</h3>
-            <p>Cari dan pilih data SPK langsung di sini tanpa perlu pindah halaman.</p>
+            <p>Pilih data SPK berawalan <b>AM</b> untuk mengisi data form otomatis dari CRM.</p>
           </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <button
               type="button"
               className="primary"
+              disabled={loadingCrm}
               onClick={() => {
                 setShowSpkPicker(true);
                 if (spkRows.length === 0) loadSpkDirectly();
               }}
             >
               <Search size={15} />
-              {selectedSpk ? "Ganti / Cari SPK" : "Cari & Pilih Data SPK"}
+              {loadingCrm
+                ? "Mengambil Data CRM..."
+                : selectedSpk
+                ? "Ganti / Cari SPK"
+                : "Cari & Pilih Data SPK"}
             </button>
           </div>
         </div>
 
-        {selectedSpkSummary ? (
+        {(selectedSpkSummary || activeCrmRecord) ? (
           <div className="selectedCustomer" style={{ margin: 0 }}>
             <div className="avatar large">
-              {(selectedSpkSummary.customerName || "SPK").slice(0, 2).toUpperCase()}
+              {(activeCrmRecord?.mappedFields?.name || selectedSpkSummary?.customerName || "SPK")
+                .slice(0, 2)
+                .toUpperCase()}
             </div>
             <div style={{ flex: 1, minWidth: 180 }}>
-              <b>{selectedSpkSummary.customerName || "Pelanggan SPK"}</b>
+              <b>
+                {activeCrmRecord?.mappedFields?.name ||
+                  selectedSpkSummary?.customerName ||
+                  "Pelanggan SPK"}
+              </b>
               <small>
-                No. SPK: {selectedSpkSummary.spkNo || "-"} · Tipe:{" "}
-                {selectedSpkSummary.vehicleType || "-"} · Warna:{" "}
-                {selectedSpkSummary.color || "-"}
+                No. SPK: {activeCrmRecord?.soNumber || selectedSpkSummary?.spkNo || "-"} · Tipe:{" "}
+                {selectedSpkSummary?.vehicleType || "-"} · Warna:{" "}
+                {activeCrmRecord?.mappedFields?.color || selectedSpkSummary?.color || "-"}
+                {activeCrmRecord ? " · Sumber: CRM" : ""}
               </small>
             </div>
             <button
               type="button"
               className="secondary"
-              onClick={() => onSelectSpk(null)}
+              onClick={() => {
+                onSelectSpk(null);
+                setActiveCrmRecord(null);
+              }}
             >
               Lepas Pilihan
             </button>
-            {selectedSpkSummary.spkNo && (
+            {(activeCrmRecord?.soNumber || selectedSpkSummary?.spkNo) && (
               <button
                 type="button"
                 className="secondary"
@@ -1704,6 +1768,9 @@ export default function MosDocGeneratorPage({
                                     onSelectSpk(row);
                                     applySpkToCurrentForm(row);
                                     setShowSpkPicker(false);
+                                    if (s.spkNo) {
+                                      loadCrmAndApply(s.spkNo, row);
+                                    }
                                   }}
                                 >
                                   Pilih SPK
@@ -1739,6 +1806,9 @@ export default function MosDocGeneratorPage({
                                 onSelectSpk(row);
                                 applySpkToCurrentForm(row);
                                 setShowSpkPicker(false);
+                                if (s.spkNo) {
+                                  loadCrmAndApply(s.spkNo, row);
+                                }
                               }}
                             >
                               Pilih SPK

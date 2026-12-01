@@ -33,11 +33,19 @@ function readRawBody(req) {
 export default async function handler(req, res) {
   const reqUrl = new URL(req.url || "/", "http://localhost");
   const routeParam = reqUrl.searchParams.get("route");
+  const targetParam = reqUrl.searchParams.get("target");
   if (routeParam !== null) {
     reqUrl.searchParams.delete("route");
   }
+  if (targetParam !== null) {
+    reqUrl.searchParams.delete("target");
+  }
 
-  const cleanRoute = (routeParam ?? reqUrl.pathname.replace(/^\/mos-proxy\/?/, "")).replace(/^\/+/, "");
+  const isCrm = targetParam === "crm" || reqUrl.pathname.startsWith("/crm-mos-proxy");
+  const basePrefix = isCrm ? "/crm-mos" : "/mos";
+  const cleanRoute = (
+    routeParam ?? reqUrl.pathname.replace(/^\/(?:crm-)?mos-proxy\/?/, "")
+  ).replace(/^\/+/, "");
 
   if (cleanRoute === "reset-session") {
     res.setHeader("Set-Cookie", "PHPSESSID=; Path=/; Max-Age=0; HttpOnly");
@@ -47,7 +55,7 @@ export default async function handler(req, res) {
   }
 
   const qs = reqUrl.searchParams.toString();
-  const targetPath = `/mos/${cleanRoute}${qs ? `?${qs}` : ""}`;
+  const targetPath = `${basePrefix}/${cleanRoute}${qs ? `?${qs}` : ""}`;
 
   try {
     const bodyBuffer = await readRawBody(req);
@@ -55,7 +63,7 @@ export default async function handler(req, res) {
     const headers = {
       host: OP_HOST,
       origin: OP_ORIGIN,
-      referer: `${OP_ORIGIN}/mos/login.php`,
+      referer: isCrm ? `${OP_ORIGIN}/crm-mos/` : `${OP_ORIGIN}/mos/login.php`,
     };
 
     if (req.headers["content-type"]) {
@@ -63,6 +71,9 @@ export default async function handler(req, res) {
     }
     if (req.headers.cookie) {
       headers.cookie = req.headers.cookie;
+    }
+    if (req.headers.authorization) {
+      headers.authorization = req.headers.authorization;
     }
     if (req.headers["x-requested-with"]) {
       headers["x-requested-with"] = req.headers["x-requested-with"];
@@ -111,7 +122,7 @@ export default async function handler(req, res) {
               setCookie.map((c) =>
                 c
                   .replace(/;\s*domain=[^;]+/gi, "")
-                  .replace(/;\s*path=\/mos\/?/gi, "; Path=/")
+                  .replace(/;\s*path=\/(?:crm-)?mos\/?/gi, "; Path=/")
               )
             );
           }
