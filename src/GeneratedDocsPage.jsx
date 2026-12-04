@@ -18,6 +18,9 @@ import {
 } from "lucide-react";
 import {
   deleteGeneratedMosDoc,
+  downloadMosDocxFromOriginalTemplate,
+  downloadOverlayDocxForDoc,
+  downloadOverlayPdfForDoc,
   getGeneratedMosDocs,
   openMosPdfPrintWindow,
   saveGeneratedMosDoc,
@@ -38,6 +41,39 @@ export default function GeneratedDocsPage({ profile }) {
   const [editDoc, setEditDoc] = useState(null);
   const [editValues, setEditValues] = useState({});
   const [savingEdit, setSavingEdit] = useState(false);
+  const [overlayDoc, setOverlayDoc] = useState(null);
+  const [overlayFields, setOverlayFields] = useState([]);
+  const [overlayOffsetX, setOverlayOffsetX] = useState(0);
+  const [overlayOffsetY, setOverlayOffsetY] = useState(0);
+  const [downloadingOverlay, setDownloadingOverlay] = useState(false);
+
+  function openOverlayModal(doc, originalDoc = null) {
+    const fields = Array.isArray(doc?.form_fields) ? doc.form_fields : [];
+    const values = doc?.form_values || {};
+    const origValues = originalDoc?.form_values || {};
+
+    let defaultPicked = [];
+    if (originalDoc) {
+      defaultPicked = fields
+        .filter((f) => {
+          const nextV = String(values[f.id] || "").trim();
+          const prevV = String(origValues[f.id] || "").trim();
+          return nextV !== "" && nextV !== prevV;
+        })
+        .map((f) => f.id);
+    }
+
+    if (defaultPicked.length === 0) {
+      defaultPicked = fields
+        .filter((f) => /address/i.test(f.id) && String(values[f.id] || "").trim())
+        .map((f) => f.id);
+    }
+
+    setOverlayDoc(doc);
+    setOverlayFields(defaultPicked);
+    setOverlayOffsetX(0);
+    setOverlayOffsetY(0);
+  }
 
   async function loadDocs() {
     setLoading(true);
@@ -524,6 +560,32 @@ export default function GeneratedDocsPage({ profile }) {
               </button>
               <button
                 type="button"
+                className="secondary"
+                onClick={() => {
+                  const target = detailDoc;
+                  setDetailDoc(null);
+                  openOverlayModal(target);
+                }}
+              >
+                <Printer size={16} />
+                Print Susulan (Kertas TTD)
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                onClick={async () => {
+                  try {
+                    await downloadMosDocxFromOriginalTemplate(detailDoc);
+                  } catch (err) {
+                    setError(err.message);
+                  }
+                }}
+              >
+                <FileText size={16} />
+                Download Word (.docx)
+              </button>
+              <button
+                type="button"
                 className="primary"
                 onClick={async () => {
                   try {
@@ -534,7 +596,7 @@ export default function GeneratedDocsPage({ profile }) {
                 }}
               >
                 <Printer size={16} />
-                Cetak / Save as PDF
+                Download PDF
               </button>
             </div>
           </div>
@@ -604,6 +666,32 @@ export default function GeneratedDocsPage({ profile }) {
               </button>
               <button
                 type="button"
+                className="secondary"
+                onClick={() => {
+                  const target = detailDoc;
+                  setDetailDoc(null);
+                  openOverlayModal(target);
+                }}
+              >
+                <Printer size={16} />
+                Print Susulan (Kertas TTD)
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={savingEdit}
+                onClick={() => {
+                  const origDoc = editDoc;
+                  const mergedDoc = { ...editDoc, form_values: editValues };
+                  setEditDoc(null);
+                  openOverlayModal(mergedDoc, origDoc);
+                }}
+              >
+                <Printer size={16} />
+                Print Hanya Yang Diubah
+              </button>
+              <button
+                type="button"
                 className="primary"
                 disabled={savingEdit}
                 onClick={(e) => handleSaveEdit(e, true)}
@@ -613,6 +701,185 @@ export default function GeneratedDocsPage({ profile }) {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {overlayDoc && (
+        <div className="modalback">
+          <div className="modal" style={{ maxWidth: 620, width: "95%" }}>
+            <div className="modalhead">
+              <div>
+                <h2>Print Susulan (Kertas Sudah TTD)</h2>
+                <p>
+                  Centang hanya kolom yang belum tercetak di kertas sebelumnya (mis. Alamat). Kolom lain dibuat transparan agar tidak menimpa cetakan &amp; tanda tangan.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="iconbtn"
+                onClick={() => setOverlayDoc(null)}
+              >
+                <X />
+              </button>
+            </div>
+            <div className="formscroll">
+              <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="secondary"
+                  style={{ padding: "5px 10px", fontSize: 11 }}
+                  onClick={() =>
+                    setOverlayFields(
+                      (overlayDoc.form_fields || [])
+                        .filter((f) => f.id !== "ktp_attachment" && String(overlayDoc.form_values?.[f.id] || "").trim())
+                        .map((f) => f.id)
+                    )
+                  }
+                >
+                  Pilih Semua Terisi
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  style={{ padding: "5px 10px", fontSize: 11 }}
+                  onClick={() => setOverlayFields([])}
+                >
+                  Kosongkan
+                </button>
+              </div>
+
+              <div style={{ display: "grid", gap: 8, marginBottom: 16 }}>
+                {(overlayDoc.form_fields || [])
+                  .filter((f) => f.id !== "ktp_attachment")
+                  .map((field) => {
+                    const val = String(overlayDoc.form_values?.[field.id] || "").trim();
+                    const checked = overlayFields.includes(field.id);
+                    return (
+                      <label
+                        key={field.id}
+                        style={{
+                          display: "flex",
+                          alignItems: "flex-start",
+                          gap: 10,
+                          padding: "8px 10px",
+                          border: "1px solid #e2e8f0",
+                          borderRadius: 8,
+                          background: checked ? "#f8fafc" : "#fff",
+                          cursor: val ? "pointer" : "not-allowed",
+                          opacity: val ? 1 : 0.55,
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          disabled={!val}
+                          checked={checked}
+                          onChange={() =>
+                            setOverlayFields((prev) =>
+                              prev.includes(field.id)
+                                ? prev.filter((id) => id !== field.id)
+                                : [...prev, field.id]
+                            )
+                          }
+                          style={{ marginTop: 3 }}
+                        />
+                        <div style={{ fontSize: 12 }}>
+                          <b>{field.label || field.id}</b>
+                          <div style={{ color: "#64748b", marginTop: 2 }}>
+                            {val || "(Kosong)"}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+              </div>
+
+              <div className="formgrid">
+                <div className="field">
+                  <label>Geser Kiri / Kanan (mm)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="-20"
+                    max="20"
+                    value={overlayOffsetX}
+                    onChange={(e) => setOverlayOffsetX(Number(e.target.value) || 0)}
+                  />
+                </div>
+                <div className="field">
+                  <label>Geser Atas / Bawah (mm)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="-20"
+                    max="20"
+                    value={overlayOffsetY}
+                    onChange={(e) => setOverlayOffsetY(Number(e.target.value) || 0)}
+                  />
+                </div>
+              </div>
+            </div>
+            <div className="modalfoot">
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setOverlayDoc(null)}
+              >
+                Tutup
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={downloadingOverlay || overlayFields.length === 0}
+                onClick={async () => {
+                  setDownloadingOverlay(true);
+                  setError("");
+                  try {
+                    await downloadOverlayDocxForDoc(overlayDoc, {
+                      onlyFields: overlayFields,
+                    });
+                    setNotice("Word (.docx) Susulan berhasil diunduh.");
+                    setOverlayDoc(null);
+                  } catch (err) {
+                    setError(err?.message || "Gagal membuat Word susulan.");
+                  } finally {
+                    setDownloadingOverlay(false);
+                  }
+                }}
+              >
+                <FileText size={16} />
+                {downloadingOverlay
+                  ? "Memproses..."
+                  : `Download Word Susulan (${overlayFields.length})`}
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={downloadingOverlay || overlayFields.length === 0}
+                onClick={async () => {
+                  setDownloadingOverlay(true);
+                  setError("");
+                  try {
+                    await downloadOverlayPdfForDoc(overlayDoc, {
+                      onlyFields: overlayFields,
+                      offsetXmm: overlayOffsetX,
+                      offsetYmm: overlayOffsetY,
+                    });
+                    setNotice("PDF Susulan berhasil diunduh. Masukkan kertas yang sudah TTD ke printer lalu cetak PDF ini.");
+                    setOverlayDoc(null);
+                  } catch (err) {
+                    setError(err?.message || "Gagal membuat PDF susulan.");
+                  } finally {
+                    setDownloadingOverlay(false);
+                  }
+                }}
+              >
+                <Printer size={16} />
+                {downloadingOverlay
+                  ? "Membuat PDF Susulan..."
+                  : `Download PDF Susulan (${overlayFields.length})`}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

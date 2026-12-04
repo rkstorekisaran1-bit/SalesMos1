@@ -83,7 +83,7 @@ function normalizeTemplateData(data) {
   if (!data || typeof data !== "object") return result;
   for (const [key, value] of Object.entries(data)) {
     if (FORBIDDEN_KEYS.has(key)) continue;
-    result[key] = value === null || value === undefined || value === "" ? "-" : String(value);
+    result[key] = value === null || value === undefined || value === "" ? "" : String(value);
   }
   return result;
 }

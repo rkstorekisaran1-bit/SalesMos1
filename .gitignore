@@ -1,4 +1,4 @@
-﻿node_modules/
+node_modules/
 dist/
 .env
 .env.*
@@ -6,3 +6,5 @@ dist/
 
 Chery_Sales_Admin_v1_Source.zip
 .vercel
+
+dummy_preview/

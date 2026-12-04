@@ -28,10 +28,10 @@ function buildCrmAddress(rec = {}) {
   const province = String(rec.buyer_province || "").trim();
 
   if (village && !upperBase.includes(village.toUpperCase())) {
-    parts.push(`Kel/Desa: ${village}`);
+    parts.push(`Kel. ${village}`);
   }
   if (subdistrict && !upperBase.includes(subdistrict.toUpperCase())) {
-    parts.push(`Kecamatan: ${subdistrict}`);
+    parts.push(`Kec. ${subdistrict}`);
   }
   if (district && !upperBase.includes(district.toUpperCase())) {
     parts.push(district);
@@ -68,13 +68,33 @@ export function mapCrmRecordToFields(rec = {}, soNumber = "") {
       ? String(Math.round(receivedNum))
       : "";
 
+  const streetAddress = String(rec.buyer_tin_address || "").trim();
+  const genderCode = String(rec.buyer_gender || "").trim().toUpperCase();
+  const genderLabel =
+    genderCode === "L" || genderCode === "M"
+      ? "Laki-Laki"
+      : genderCode === "W" || genderCode === "P" || genderCode === "F"
+      ? "Perempuan"
+      : "";
+  let computedAge = "";
+  if (rec.buyer_dob && /^\d{4}-\d{2}-\d{2}/.test(String(rec.buyer_dob))) {
+    const dob = new Date(String(rec.buyer_dob));
+    if (!Number.isNaN(dob.getTime())) {
+      const diff = Date.now() - dob.getTime();
+      const yrs = Math.floor(diff / (365.25 * 24 * 60 * 60 * 1000));
+      if (yrs > 0 && yrs < 120) computedAge = `${yrs} Tahun`;
+    }
+  }
+
   const out = {
     spk_no: soNumber,
     do_no: soNumber,
     name: cleanName,
+    tax_invoice_name: cleanStnkName,
     car_license_name: cleanStnkName,
     id_number: cleanNik,
     address: fullAddress,
+    street_address: streetAddress || fullAddress,
     car_license_address: fullAddress,
     kelurahan: String(rec.buyer_village || "").trim(),
     kecamatan: String(rec.buyer_subdistrict || "").trim(),
@@ -83,6 +103,10 @@ export function mapCrmRecordToFields(rec = {}, soNumber = "") {
     email: String(rec.buyer_email || "").trim(),
     phone: cleanPhone,
     occupation: String(rec.buyer_occupation || rec.buyer_career_type || "").trim(),
+    birth_date: rec.buyer_dob ? String(rec.buyer_dob).slice(0, 10) : "",
+    gender: genderLabel,
+    age: computedAge,
+    nationality: "WNI",
     color: String(rec.vehicle_color || "").trim(),
     manufacture_year: String(rec.vehicle_year || "").trim(),
     otr_price: rec.otr_price ? String(rec.otr_price) : "",

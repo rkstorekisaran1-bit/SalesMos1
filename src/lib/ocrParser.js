@@ -371,8 +371,9 @@ export function parseKtpText(rawText = "") {
   const fullAddressParts = [
     data.address,
     data.rt_rw ? `RT/RW: ${data.rt_rw}` : "",
-    data.kelurahan ? `Kel/Desa: ${data.kelurahan}` : "",
-    data.kecamatan ? `Kecamatan: ${data.kecamatan}` : "",
+    data.kelurahan ? `Kel. ${data.kelurahan}` : "",
+    data.kecamatan ? `Kec. ${data.kecamatan}` : "",
+    data.car_license_district || "",
   ].filter(Boolean);
   if (fullAddressParts.length > 0) {
     data.address = fullAddressParts.join(", ");

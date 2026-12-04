@@ -1379,8 +1379,58 @@ export default function MosDocGeneratorPage({
               <div style={{ maxHeight: 520, overflowY: "auto", paddingRight: 4 }}>
                 {activeGenerator.params.map((field) => {
                   const isNikField = field.id === "id_number";
+                  const isImageField = field.type === "image" || field.id === "ktp_attachment";
                   const isRequired = REQUIRED_FIELD_IDS.has(field.id);
                   const currentValue = String(formValues[field.id] ?? "");
+
+                  if (isImageField) {
+                    return (
+                      <div className="field" key={field.id}>
+                        <label>{field.label || field.id}</label>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              if (!file) return;
+                              const reader = new FileReader();
+                              reader.onload = () => {
+                                if (typeof reader.result === "string") {
+                                  updateFormField(field.id, reader.result);
+                                }
+                              };
+                              reader.readAsDataURL(file);
+                            }}
+                          />
+                          {currentValue && (
+                            <button
+                              type="button"
+                              className="secondary"
+                              style={{ padding: "5px 10px", fontSize: 11 }}
+                              onClick={() => updateFormField(field.id, "")}
+                            >
+                              Hapus Foto
+                            </button>
+                          )}
+                        </div>
+                        {currentValue && (
+                          <img
+                            src={currentValue}
+                            alt="Lampiran KTP"
+                            style={{
+                              marginTop: 8,
+                              maxWidth: 260,
+                              maxHeight: 160,
+                              objectFit: "contain",
+                              borderRadius: 6,
+                              border: "1px solid #cbd5e1",
+                            }}
+                          />
+                        )}
+                      </div>
+                    );
+                  }
 
                   return (
                     <div className="field" key={field.id}>
