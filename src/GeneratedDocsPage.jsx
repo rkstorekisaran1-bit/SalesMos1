@@ -15,6 +15,7 @@ import {
   FolderOpen,
   ChevronDown,
   ChevronUp,
+  FileText,
 } from "lucide-react";
 import {
   deleteGeneratedMosDoc,
