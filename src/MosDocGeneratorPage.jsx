@@ -29,6 +29,7 @@ import {
   uploadLocalTemplate,
 } from "./lib/mosDocuments.js";
 import { getSavedDefaultCity, getSavedOpCredentials, loginToMos } from "./lib/opAuth.js";
+import { customerRowToDocFields } from "./CustomersPage.jsx";
 import { fetchSpkWithAutoLogin } from "./lib/spkApi.js";
 import { runOcrScan } from "./lib/ocrParser.js";
 import { logSalesActivity } from "./lib/activityLog.js";
@@ -45,6 +46,13 @@ export default function MosDocGeneratorPage({
   onSpkLoaded,
   selectedSpk,
   onSelectSpk,
+  selectedCustomer = null,
+  onSelectCustomer,
+  customers = [],
+  crmDataBySpk: externalCrmDataBySpk,
+  setCrmDataBySpk: externalSetCrmDataBySpk,
+  activeCrmRecord: externalActiveCrmRecord,
+  setActiveCrmRecord: externalSetActiveCrmRecord,
   onGoToGenerated,
   onGoToSettings,
 }) {
@@ -77,8 +85,26 @@ export default function MosDocGeneratorPage({
   const [spkSearch, setSpkSearch] = useState("");
   const [loadingSpkList, setLoadingSpkList] = useState(false);
   const [loadingCrm, setLoadingCrm] = useState(false);
-  const [crmDataBySpk, setCrmDataBySpk] = useState({});
-  const [activeCrmRecord, setActiveCrmRecord] = useState(null);
+  const [localCrmDataBySpk, setLocalCrmDataBySpk] = useState({});
+  const [localActiveCrmRecord, setLocalActiveCrmRecord] = useState(null);
+  const crmDataBySpk = externalCrmDataBySpk ?? localCrmDataBySpk;
+  const setCrmDataBySpk = externalSetCrmDataBySpk ?? setLocalCrmDataBySpk;
+  const activeCrmRecord = externalActiveCrmRecord ?? localActiveCrmRecord;
+  const setActiveCrmRecord = externalSetActiveCrmRecord ?? setLocalActiveCrmRecord;
+
+  const [sharedEdits, setSharedEdits] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem("mos_shared_edits_v1");
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  });
+  useEffect(() => {
+    try {
+      sessionStorage.setItem("mos_shared_edits_v1", JSON.stringify(sharedEdits));
+    } catch {}
+  }, [sharedEdits]);
 
   const [sidePreview, setSidePreview] = useState(null); // { label, url }
   const [sidePreviewError, setSidePreviewError] = useState(false);
@@ -296,6 +322,39 @@ export default function MosDocGeneratorPage({
     "documents_receiver_address",
   ]);
 
+  function resolveMatchingCustomer(spkRow = selectedSpk, crmOverride = null) {
+    if (selectedCustomer) return selectedCustomer;
+    if (!Array.isArray(customers) || customers.length === 0) return null;
+    const spkSummary = spkRow ? extractSpkSummary(spkHeaders, spkRow.cells) : null;
+    const spkCode = normalizeAmSpkCode(spkSummary?.spkNo || activeCrmRecord?.soNumber || "");
+    if (spkCode) {
+      const bySpk = customers.find(
+        (c) => normalizeAmSpkCode(c.vehicle?.spk_no || c.doc_fields?.spk_no || "") === spkCode
+      );
+      if (bySpk) return bySpk;
+    }
+    const nik = String(crmOverride?.id_number || activeCrmRecord?.mappedFields?.id_number || "").trim();
+    if (nik) {
+      const byNik = customers.find((c) => String(c.nik || c.doc_fields?.id_number || "").trim() === nik);
+      if (byNik) return byNik;
+    }
+    const custName = String(
+      crmOverride?.name || activeCrmRecord?.mappedFields?.name || spkSummary?.customerName || ""
+    )
+      .trim()
+      .toUpperCase();
+    if (custName) {
+      const byName = customers.find((c) => String(c.full_name || "").trim().toUpperCase() === custName);
+      if (byName) return byName;
+    }
+    return null;
+  }
+
+  const resolvedCustomer = useMemo(
+    () => resolveMatchingCustomer(selectedSpk),
+    [selectedCustomer, customers, selectedSpk, spkHeaders, activeCrmRecord]
+  );
+
   function buildMappedValues(params, spkRow = selectedSpk, crmOverride = null) {
     const mapped = mapSpkToParams(
       spkHeaders,
@@ -303,14 +362,34 @@ export default function MosDocGeneratorPage({
       params,
       profile?.full_name || ""
     );
+    const matchedCust = resolveMatchingCustomer(spkRow, crmOverride);
     const spkSummary = spkRow ? extractSpkSummary(spkHeaders, spkRow.cells) : null;
-    const spkCode = normalizeAmSpkCode(spkSummary?.spkNo || activeCrmRecord?.soNumber || "");
+    const spkCode = normalizeAmSpkCode(
+      spkSummary?.spkNo ||
+        activeCrmRecord?.soNumber ||
+        matchedCust?.vehicle?.spk_no ||
+        matchedCust?.doc_fields?.spk_no ||
+        ""
+    );
     const crmFields = crmOverride || (spkCode ? crmDataBySpk[spkCode]?.mappedFields : null);
     if (crmFields) {
       for (const p of params || []) {
         if (crmFields[p.id]) {
           mapped[p.id] = crmFields[p.id];
         }
+      }
+    }
+    if (matchedCust) {
+      const custFields = customerRowToDocFields(matchedCust);
+      for (const p of params || []) {
+        if (custFields[p.id]) {
+          mapped[p.id] = custFields[p.id];
+        }
+      }
+    }
+    for (const p of params || []) {
+      if (sharedEdits[p.id] !== undefined && sharedEdits[p.id] !== "") {
+        mapped[p.id] = sharedEdits[p.id];
       }
     }
     if ("city" in mapped && !mapped.city) {
@@ -418,6 +497,10 @@ export default function MosDocGeneratorPage({
 
   function updateFormField(fieldId, nextVal) {
     setFormValues((prev) => ({
+      ...prev,
+      [fieldId]: nextVal,
+    }));
+    setSharedEdits((prev) => ({
       ...prev,
       [fieldId]: nextVal,
     }));
@@ -823,24 +906,45 @@ export default function MosDocGeneratorPage({
           </div>
         </div>
 
-        {(selectedSpkSummary || activeCrmRecord) ? (
+        {(selectedSpkSummary || activeCrmRecord || resolvedCustomer) ? (
           <div className="selectedCustomer" style={{ margin: 0 }}>
             <div className="avatar large">
-              {(activeCrmRecord?.mappedFields?.name || selectedSpkSummary?.customerName || "SPK")
+              {(
+                resolvedCustomer?.full_name ||
+                activeCrmRecord?.mappedFields?.name ||
+                selectedSpkSummary?.customerName ||
+                "SPK"
+              )
                 .slice(0, 2)
                 .toUpperCase()}
             </div>
             <div style={{ flex: 1, minWidth: 180 }}>
               <b>
-                {activeCrmRecord?.mappedFields?.name ||
+                {resolvedCustomer?.full_name ||
+                  activeCrmRecord?.mappedFields?.name ||
                   selectedSpkSummary?.customerName ||
                   "Pelanggan SPK"}
               </b>
               <small>
-                No. SPK: {activeCrmRecord?.soNumber || selectedSpkSummary?.spkNo || "-"} · Tipe:{" "}
-                {selectedSpkSummary?.vehicleType || "-"} · Warna:{" "}
-                {activeCrmRecord?.mappedFields?.color || selectedSpkSummary?.color || "-"}
+                No. SPK:{" "}
+                {activeCrmRecord?.soNumber ||
+                  selectedSpkSummary?.spkNo ||
+                  resolvedCustomer?.vehicle?.spk_no ||
+                  resolvedCustomer?.doc_fields?.spk_no ||
+                  "-"}{" "}
+                · Tipe:{" "}
+                {selectedSpkSummary?.vehicleType ||
+                  resolvedCustomer?.vehicle?.variant ||
+                  resolvedCustomer?.doc_fields?.type ||
+                  "-"}{" "}
+                · Warna:{" "}
+                {activeCrmRecord?.mappedFields?.color ||
+                  selectedSpkSummary?.color ||
+                  resolvedCustomer?.vehicle?.color ||
+                  resolvedCustomer?.doc_fields?.color ||
+                  "-"}
                 {activeCrmRecord ? " · Sumber: CRM" : ""}
+                {resolvedCustomer ? " · Database Pelanggan" : ""}
               </small>
             </div>
             <button
@@ -848,7 +952,9 @@ export default function MosDocGeneratorPage({
               className="secondary"
               onClick={() => {
                 onSelectSpk(null);
+                onSelectCustomer?.(null);
                 setActiveCrmRecord(null);
+                setSharedEdits({});
               }}
             >
               Lepas Pilihan

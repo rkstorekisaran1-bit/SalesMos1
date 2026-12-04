@@ -24,6 +24,9 @@ import { getCustomers, saveCustomer, deleteCustomer } from "./lib/storage.js";
 import UserManagement from "./UserManagement.jsx";
 import SpkPage from "./SpkPage.jsx";
 import MosDocGeneratorPage from "./MosDocGeneratorPage.jsx";
+import CustomersPage from "./CustomersPage.jsx";
+import { extractSpkSummary } from "./lib/mosDocuments.js";
+import { normalizeAmSpkCode } from "./lib/crmSpkApi.js";
 import GeneratedDocsPage from "./GeneratedDocsPage.jsx";
 import SettingsPage from "./SettingsPage.jsx";
 import TeamActivityPage from "./TeamActivityPage.jsx";
@@ -101,7 +104,53 @@ export default function App({ profile, session, onLogout, roleLabel: passedRoleL
   const [mobileNav, setMobileNav] = useState(false);
 
   const [spkData, setSpkData] = useState({ headers: [], rows: [] });
-  const [selectedSpk, setSelectedSpk] = useState(null);
+  const [selectedSpk, setSelectedSpkState] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem("mos_selected_spk_v1");
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [selectedCustomer, setSelectedCustomerState] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem("mos_selected_customer_v1");
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [crmDataBySpk, setCrmDataBySpk] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem("mos_crm_cache_v1");
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [activeCrmRecord, setActiveCrmRecord] = useState(null);
+
+  function setSelectedSpk(row) {
+    setSelectedSpkState(row);
+    try {
+      if (row) sessionStorage.setItem("mos_selected_spk_v1", JSON.stringify(row));
+      else sessionStorage.removeItem("mos_selected_spk_v1");
+    } catch {}
+  }
+
+  function setSelectedCustomer(cust) {
+    setSelectedCustomerState(cust);
+    try {
+      if (cust) sessionStorage.setItem("mos_selected_customer_v1", JSON.stringify(cust));
+      else sessionStorage.removeItem("mos_selected_customer_v1");
+    } catch {}
+  }
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem("mos_crm_cache_v1", JSON.stringify(crmDataBySpk));
+    } catch {}
+  }, [crmDataBySpk]);
   const [opStatus, setOpStatus] = useState(() => {
     const creds = getSavedOpCredentials(userId);
     return {
@@ -402,6 +451,17 @@ export default function App({ profile, session, onLogout, roleLabel: passedRoleL
               onSpkLoaded={setSpkData}
               onSelectSpkForDoc={(row) => {
                 setSelectedSpk(row);
+                const sum = extractSpkSummary(spkData.headers || [], row?.cells || []);
+                const spkCode = normalizeAmSpkCode(sum?.spkNo || "");
+                const matchedCust = spkCode
+                  ? customers.find(
+                      (c) =>
+                        normalizeAmSpkCode(c.vehicle?.spk_no || c.doc_fields?.spk_no || "") ===
+                        spkCode
+                    ) || null
+                  : null;
+                setSelectedCustomer(matchedCust);
+                setActiveCrmRecord(spkCode ? crmDataBySpk[spkCode] || null : null);
                 navigateTo("mos-generator");
               }}
               onGoToSettings={() => navigateTo("settings")}
@@ -415,7 +475,32 @@ export default function App({ profile, session, onLogout, roleLabel: passedRoleL
               spkData={spkData}
               onSpkLoaded={setSpkData}
               selectedSpk={selectedSpk}
-              onSelectSpk={setSelectedSpk}
+              onSelectSpk={(row) => {
+                setSelectedSpk(row);
+                if (!row) {
+                  setSelectedCustomer(null);
+                  setActiveCrmRecord(null);
+                  return;
+                }
+                const sum = extractSpkSummary(spkData.headers || [], row?.cells || []);
+                const spkCode = normalizeAmSpkCode(sum?.spkNo || "");
+                const matchedCust = spkCode
+                  ? customers.find(
+                      (c) =>
+                        normalizeAmSpkCode(c.vehicle?.spk_no || c.doc_fields?.spk_no || "") ===
+                        spkCode
+                    ) || null
+                  : null;
+                setSelectedCustomer(matchedCust);
+                setActiveCrmRecord(spkCode ? crmDataBySpk[spkCode] || null : null);
+              }}
+              selectedCustomer={selectedCustomer}
+              onSelectCustomer={setSelectedCustomer}
+              customers={customers}
+              crmDataBySpk={crmDataBySpk}
+              setCrmDataBySpk={setCrmDataBySpk}
+              activeCrmRecord={activeCrmRecord}
+              setActiveCrmRecord={setActiveCrmRecord}
               onGoToGenerated={() => navigateTo("mos-history")}
               onGoToSettings={() => navigateTo("settings")}
             />
@@ -429,55 +514,41 @@ export default function App({ profile, session, onLogout, roleLabel: passedRoleL
             )}
 
           {page === "customers" && (
-            <div className="panel">
-              <div className="panelhead">
-                <div>
-                  <h3>Database Pelanggan</h3>
-                  <p>Data identitas pelanggan kendaraan Chery</p>
-                </div>
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => {
-                    setForm({ ...empty });
-                    setShowForm(true);
-                  }}
-                >
-                  <Plus size={17} /> Tambah Pelanggan
-                </button>
-              </div>
-              <div className="toolbar">
-                <div className="search">
-                  <Search size={17} />
-                  <input
-                    placeholder="Cari nama, NIK, atau nomor telepon..."
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                  />
-                </div>
-                <button type="button" className="secondary" onClick={refresh}>
-                  <RefreshCw size={16} /> Refresh
-                </button>
-              </div>
-              <CustomerTable
-                rows={filtered}
-                onSelect={(c) => {
-                  setSelected(c.id);
-                  setPage("documents");
-                }}
-                onDelete={remove}
-                onEdit={(c) => {
-                  setForm({
-                    ...empty,
-                    ...c,
-                    vehicle: { ...empty.vehicle, ...c.vehicle },
-                    payment: { ...empty.payment, ...c.payment },
-                  });
-                  setShowForm(true);
-                }}
-                canDelete={canDelete}
-              />
-            </div>
+            <CustomersPage
+              customers={customers}
+              busy={busy}
+              profile={profile}
+              session={session}
+              spkData={spkData}
+              onSpkLoaded={setSpkData}
+              onSaveCustomer={async (payload) => {
+                await saveCustomer(payload, { userId: session?.user?.id });
+                setNotice(
+                  payload.id
+                    ? "Data pelanggan berhasil diperbarui di Supabase."
+                    : "Data pelanggan berhasil disimpan ke Supabase."
+                );
+                await refresh();
+              }}
+              onDeleteCustomer={remove}
+              onUseCustomerForDoc={(customer) => {
+                setSelectedCustomer(customer);
+                const spkCode = normalizeAmSpkCode(
+                  customer?.vehicle?.spk_no || customer?.doc_fields?.spk_no || ""
+                );
+                const matchedRow = spkCode
+                  ? (spkData.rows || []).find(
+                      (r) =>
+                        normalizeAmSpkCode(
+                          extractSpkSummary(spkData.headers || [], r.cells || []).spkNo
+                        ) === spkCode
+                    ) || null
+                  : null;
+                setSelectedSpk(matchedRow);
+                setActiveCrmRecord(spkCode ? crmDataBySpk[spkCode] || null : null);
+                navigateTo("mos-generator");
+              }}
+            />
           )}
 
           {page === "vehicles" && (

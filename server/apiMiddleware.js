@@ -19,6 +19,12 @@ const MAX_LIMIT = 50;
 
 const CUSTOMER_COLS =
   "id, full_name, nik, birth_place, birth_date, occupation, address, phone, email, sales_name, created_by, created_at, updated_at";
+const CUSTOMER_COLS_EXT = `${CUSTOMER_COLS}, doc_fields`;
+
+function isMissingDocFieldsColumnError(err) {
+  const msg = String(err?.message || err?.details || "").toLowerCase();
+  return err?.code === "42703" || msg.includes("doc_fields");
+}
 const VEHICLE_COLS =
   "id, customer_id, model, variant, color, year, vin, engine_no, spk_no, created_at";
 const PAYMENT_COLS =
@@ -800,11 +806,21 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
       if (pathname === "/customers" && req.method === "GET") {
         const limit = parseLimit(reqUrl.searchParams.get("limit"), MAX_LIMIT);
         const offset = parseOffset(reqUrl.searchParams.get("offset"));
-        const { data, error } = await ctx.supabase
+        let { data, error } = await ctx.supabase
           .from("customers")
-          .select(`${CUSTOMER_COLS}, vehicles(${VEHICLE_COLS}), payments(${PAYMENT_COLS})`)
+          .select(`${CUSTOMER_COLS_EXT}, vehicles(${VEHICLE_COLS}), payments(${PAYMENT_COLS})`)
           .order("created_at", { ascending: false })
           .range(offset, offset + limit - 1);
+
+        if (error && isMissingDocFieldsColumnError(error)) {
+          const fallback = await ctx.supabase
+            .from("customers")
+            .select(`${CUSTOMER_COLS}, vehicles(${VEHICLE_COLS}), payments(${PAYMENT_COLS})`)
+            .order("created_at", { ascending: false })
+            .range(offset, offset + limit - 1);
+          data = fallback.data;
+          error = fallback.error;
+        }
 
         if (error) throw error;
         sendJson(res, 200, {
@@ -820,7 +836,7 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
           return;
         }
 
-        const customerPayload = {
+        const basePayload = {
           full_name: String(body.full_name).trim(),
           nik: body.nik || null,
           birth_place: body.birth_place || null,
@@ -832,18 +848,39 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
           sales_name: body.sales_name || ctx.profile.full_name || null,
           created_by: ctx.user.id,
         };
+        const extPayload = {
+          ...basePayload,
+          doc_fields: body.doc_fields && typeof body.doc_fields === "object" ? body.doc_fields : {},
+        };
 
-        const { data: customer, error } = await ctx.supabase
+        let { data: customer, error } = await ctx.supabase
           .from("customers")
-          .insert(customerPayload)
-          .select(CUSTOMER_COLS)
+          .insert(extPayload)
+          .select(CUSTOMER_COLS_EXT)
           .single();
+
+        if (error && isMissingDocFieldsColumnError(error)) {
+          const fallback = await ctx.supabase
+            .from("customers")
+            .insert(basePayload)
+            .select(CUSTOMER_COLS)
+            .single();
+          customer = fallback.data;
+          error = fallback.error;
+        }
 
         if (error) throw error;
         await upsertRelated(ctx.supabase, "vehicles", customer.id, body.vehicle, VEHICLE_ALLOWED);
         await upsertRelated(ctx.supabase, "payments", customer.id, body.payment, PAYMENT_ALLOWED);
 
-        sendJson(res, 201, { item: customer });
+        sendJson(res, 201, {
+          item: {
+            ...customer,
+            doc_fields: customer.doc_fields || extPayload.doc_fields || {},
+            vehicle: body.vehicle || {},
+            payment: body.payment || {},
+          },
+        });
         return;
       }
 
@@ -861,7 +898,7 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
             sendJson(res, 400, { error: "Nama pelanggan wajib diisi." });
             return;
           }
-          const customerPayload = {
+          const basePayload = {
             full_name: String(body.full_name).trim(),
             nik: body.nik || null,
             birth_place: body.birth_place || null,
@@ -872,13 +909,30 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
             email: body.email || null,
             sales_name: body.sales_name || null,
           };
+          const extPayload = {
+            ...basePayload,
+            ...(body.doc_fields && typeof body.doc_fields === "object"
+              ? { doc_fields: body.doc_fields }
+              : {}),
+          };
 
-          const { data: customer, error } = await ctx.supabase
+          let { data: customer, error } = await ctx.supabase
             .from("customers")
-            .update(customerPayload)
+            .update(extPayload)
             .eq("id", customerId)
-            .select(CUSTOMER_COLS)
+            .select(CUSTOMER_COLS_EXT)
             .maybeSingle();
+
+          if (error && isMissingDocFieldsColumnError(error)) {
+            const fallback = await ctx.supabase
+              .from("customers")
+              .update(basePayload)
+              .eq("id", customerId)
+              .select(CUSTOMER_COLS)
+              .maybeSingle();
+            customer = fallback.data;
+            error = fallback.error;
+          }
 
           if (error) throw error;
           if (!customer) {
@@ -888,7 +942,14 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
 
           await upsertRelated(ctx.supabase, "vehicles", customer.id, body.vehicle, VEHICLE_ALLOWED);
           await upsertRelated(ctx.supabase, "payments", customer.id, body.payment, PAYMENT_ALLOWED);
-          sendJson(res, 200, { item: customer });
+          sendJson(res, 200, {
+            item: {
+              ...customer,
+              doc_fields: customer.doc_fields || extPayload.doc_fields || {},
+              vehicle: body.vehicle || {},
+              payment: body.payment || {},
+            },
+          });
           return;
         }
 
