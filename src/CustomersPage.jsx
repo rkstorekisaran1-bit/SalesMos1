@@ -72,7 +72,7 @@ export const CUSTOMER_FIELD_GROUPS = [
       { key: "chassis_number", label: "No. Rangka (VIN)" },
       { key: "engine_number", label: "No. Mesin" },
       { key: "sales_person", label: "Nama Sales" },
-      { key: "sales_manager", label: "Nama Supervisor / Sales Manager" },
+      { key: "sales_manager", label: "Nama Sales Supervisor" },
     ],
   },
   {

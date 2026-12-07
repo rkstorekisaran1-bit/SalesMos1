@@ -29,7 +29,7 @@ const TAG_LABELS = {
   receiver_company: { label: "Nama Perusahaan (Penerima)" },
   receiver_position: { label: "Jabatan (Penerima)" },
   sales_person: { label: "Nama Sales / Saksi" },
-  sales_manager: { label: "Nama Sales Manager" },
+  sales_manager: { label: "Nama Sales Supervisor" },
   spk_no: { label: "No. SPK / DO" },
   phone: { label: "No. Telepon / HP" },
   email: { label: "Email" },
