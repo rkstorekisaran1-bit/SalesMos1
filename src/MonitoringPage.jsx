@@ -46,12 +46,13 @@ function buildMapsUrl(coordStr = "") {
   return m ? `https://www.google.com/maps?q=${m[1]},${m[2]}` : "";
 }
 
-export default function MonitoringPage({ profile }) {
+export default function MonitoringPage({ profile, initialFocus = null }) {
   const role = String(profile?.role || "sales").toLowerCase();
   const isManagerOrAdmin = ["admin", "manager", "sales_manager"].includes(role);
   const defaultSalesCode = String(profile?.dms_sales_code || profile?.initials || "")
     .trim()
     .toUpperCase();
+  const pendingSearchRef = React.useRef(null);
 
   const [migrated, setMigrated] = useState(true);
   const [templates, setTemplates] = useState([]);
@@ -133,10 +134,30 @@ export default function MonitoringPage({ profile }) {
   useEffect(() => {
     if (activeSlug) {
       setPage(1);
-      setSearch("");
+      if (pendingSearchRef.current !== null) {
+        setSearch(pendingSearchRef.current);
+        pendingSearchRef.current = null;
+      } else {
+        setSearch("");
+      }
       loadEntries(activeSlug);
     }
   }, [activeSlug]);
+
+  useEffect(() => {
+    if (!initialFocus?.ts) return;
+    const nextCode = isManagerOrAdmin ? (initialFocus.salesCode || "") : defaultSalesCode;
+    const nextSearch = initialFocus.search || "";
+    if (isManagerOrAdmin) setSalesFilter(nextCode);
+    setPage(1);
+    if (initialFocus.slug && initialFocus.slug !== activeSlug) {
+      pendingSearchRef.current = nextSearch;
+      setActiveSlug(initialFocus.slug);
+    } else {
+      setSearch(nextSearch);
+      if (activeSlug) loadEntries(activeSlug, nextCode);
+    }
+  }, [initialFocus?.ts]);
 
   const activeTemplate = useMemo(
     () => templates.find((t) => t.slug === activeSlug) || null,
@@ -213,12 +234,22 @@ export default function MonitoringPage({ profile }) {
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         const coords = `${pos.coords.latitude.toFixed(6)}, ${pos.coords.longitude.toFixed(6)}`;
-        setEntryData((prev) => ({ ...prev, [fieldKey]: coords }));
+        setEntryData((prev) => ({
+          ...prev,
+          [fieldKey]: coords,
+          geo_meta: {
+            accuracy: typeof pos.coords.accuracy === "number" ? Math.round(pos.coords.accuracy) : null,
+            altitude: typeof pos.coords.altitude === "number" ? Math.round(pos.coords.altitude) : null,
+            speed: typeof pos.coords.speed === "number" ? Number(pos.coords.speed.toFixed(2)) : null,
+            captured_at: new Date().toISOString(),
+            source: "gps_browser",
+          },
+        }));
       },
       (err) => {
         setModalError("Gagal mengambil lokasi GPS: " + (err?.message || "Izin ditolak"));
       },
-      { enableHighAccuracy: true, timeout: 10000 }
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
     );
   }
 
@@ -539,8 +570,9 @@ export default function MonitoringPage({ profile }) {
           <tbody>
             {pagedEntries.map((row) => {
               const canDel = isManagerOrAdmin || row.created_by === profile?.id;
+              const isFocused = initialFocus?.entryId && row.id === initialFocus.entryId;
               return (
-                <tr key={row.id}>
+                <tr key={row.id} style={isFocused ? { background: "#eff6ff" } : undefined}>
                   <td style={{ whiteSpace: "nowrap" }}>{formatDisplayDate(row.activity_date)}</td>
                   <td>
                     <b>{row.sales_code || "-"}</b> · {row.sales_name || "-"}

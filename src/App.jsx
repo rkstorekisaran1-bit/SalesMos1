@@ -21,6 +21,7 @@ import {
   Activity,
   Target,
   BarChart3,
+  MapPin,
 } from "lucide-react";
 import { getCustomers, saveCustomer, deleteCustomer } from "./lib/storage.js";
 import UserManagement from "./UserManagement.jsx";
@@ -28,6 +29,7 @@ import SpkPage from "./SpkPage.jsx";
 import ProspekPage from "./ProspekPage.jsx";
 import MonitoringPage from "./MonitoringPage.jsx";
 import SalesDashboard from "./SalesDashboard.jsx";
+import TrackingSalesPage from "./TrackingSalesPage.jsx";
 import MosDocGeneratorPage from "./MosDocGeneratorPage.jsx";
 import CustomersPage from "./CustomersPage.jsx";
 import { extractSpkSummary } from "./lib/mosDocuments.js";
@@ -36,6 +38,7 @@ import GeneratedDocsPage from "./GeneratedDocsPage.jsx";
 import SettingsPage from "./SettingsPage.jsx";
 import TeamActivityPage from "./TeamActivityPage.jsx";
 import { getSavedOpCredentials, loginToMos } from "./lib/opAuth.js";
+import { apiRequest } from "./lib/apiClient.js";
 
 const empty = {
   full_name: "",
@@ -59,6 +62,7 @@ const nav = [
   { id: "spk", label: "Data SPK", path: "/data-spk", icon: ClipboardList },
   { id: "prospek", label: "Data Prospek", path: "/data-prospek", icon: Target },
   { id: "monitoring", label: "Aktivitas Sales", path: "/aktivitas-sales", icon: BarChart3 },
+  { id: "tracking-sales", label: "Peta Tracking Sales", path: "/tracking-sales", icon: MapPin },
   { id: "mos-generator", label: "Generator Dokumen", path: "/generator-dokumen", icon: FilePlus2 },
   { id: "mos-history", label: "Dokumen Tergenerate", path: "/dokumen-tergenerate", icon: FileCheck2 },
   { id: "users", label: "User Management", path: "/user-management", icon: UserCog },
@@ -70,7 +74,7 @@ function getPageFromPath(pathname, role) {
   const found = nav.find((n) => n.path === clean);
   if (!found) return "dashboard";
   const isMgr = ["admin", "manager", "sales_manager"].includes(role);
-  if (found.id === "users" && !isMgr) {
+  if ((found.id === "users" || found.id === "tracking-sales") && !isMgr) {
     return "dashboard";
   }
   if (isMgr && ["prospek", "mos-generator", "mos-history"].includes(found.id)) {
@@ -111,6 +115,36 @@ export default function App({ profile, session, onLogout, roleLabel: passedRoleL
   const [mobileNav, setMobileNav] = useState(false);
 
   const [spkData, setSpkData] = useState({ headers: [], rows: [] });
+
+  // Background Realtime GPS Ping untuk role sales
+  useEffect(() => {
+    if (profile?.role !== "sales" || !navigator?.geolocation) return;
+    let cancelled = false;
+    function pingPosition() {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (cancelled) return;
+          apiRequest("/api/tracking/ping", {
+            method: "POST",
+            body: {
+              lat: pos.coords.latitude,
+              lng: pos.coords.longitude,
+              accuracy: pos.coords.accuracy,
+              speed: pos.coords.speed,
+            },
+          }).catch(() => {});
+        },
+        () => {},
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 15000 }
+      );
+    }
+    pingPosition();
+    const timer = setInterval(pingPosition, 30000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [profile?.role]);
   const [selectedSpk, setSelectedSpkState] = useState(() => {
     try {
       const raw = sessionStorage.getItem("mos_selected_spk_v1");
@@ -276,7 +310,7 @@ export default function App({ profile, session, onLogout, roleLabel: passedRoleL
 
   const visibleNav = nav.filter((n) => {
     const isMgr = ["admin", "manager", "sales_manager"].includes(profile?.role);
-    if (n.id === "users") {
+    if (n.id === "users" || n.id === "tracking-sales") {
       return isMgr;
     }
     if (isMgr && ["prospek", "mos-generator", "mos-history"].includes(n.id)) {
@@ -351,7 +385,7 @@ export default function App({ profile, session, onLogout, roleLabel: passedRoleL
           <Menu size={20} />
         </button>
 
-        <div className="content">
+        <div className={`content ${page === "tracking-sales" ? "content-flush" : ""}`}>
           {notice && (
             <div className="notice">
               {notice}
@@ -535,6 +569,11 @@ export default function App({ profile, session, onLogout, roleLabel: passedRoleL
           )}
 
           {page === "monitoring" && <MonitoringPage profile={profile} />}
+
+          {page === "tracking-sales" &&
+            ["admin", "manager", "sales_manager"].includes(profile?.role) && (
+              <TrackingSalesPage />
+            )}
 
           {page === "mos-generator" && (
             <MosDocGeneratorPage

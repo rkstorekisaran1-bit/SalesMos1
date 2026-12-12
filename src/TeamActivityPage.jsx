@@ -5,6 +5,8 @@ import {
   ArrowRight,
   BarChart3,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ClipboardList,
   RefreshCw,
   Search,
@@ -20,6 +22,8 @@ import { fetchSpkWithAutoLogin } from "./lib/spkApi.js";
 import { fetchDoWithAutoLogin } from "./lib/doApi.js";
 import { checkNeoCrmLeads, getSavedNeoCrmConfig } from "./lib/neoCrmApi.js";
 import { getSavedOpCredentials } from "./lib/opAuth.js";
+
+const PAGE_SIZE = 10;
 
 const actionLabels = {
   generate_doc: "Generate Dokumen",
@@ -125,6 +129,7 @@ export default function TeamActivityPage({
   const [paymentFilter, setPaymentFilter] = useState("ALL"); // ALL | C | K
   const [chartMode, setChartMode] = useState("both"); // both | spk | do
   const [search, setSearch] = useState("");
+  const [tablePage, setTablePage] = useState(0);
 
   // Supabase data
   const [monitoringEntries, setMonitoringEntries] = useState([]);
@@ -695,6 +700,72 @@ export default function TeamActivityPage({
     });
   }, [logs, visibleSalesUsers, selectedSales, isManagerOrAdmin, search]);
 
+  const filteredNeoLeads = useMemo(() => {
+    let list = monthlyNeoLeads;
+    if (selectedSales !== "all") {
+      const u = visibleSalesUsers.find((x) => x.id === selectedSales);
+      if (u) {
+        const fname = normText(u.full_name);
+        list = list.filter(
+          (n) => normText(n.ownerName) === fname || normText(n.createdByName) === fname
+        );
+      }
+    }
+    if (search.trim()) {
+      const q = normText(search);
+      list = list.filter(
+        (n) =>
+          normText(n.name).includes(q) ||
+          normText(n.ownerName).includes(q) ||
+          normText(n.createdByName).includes(q) ||
+          normText(n.vehicleSeries).includes(q) ||
+          normText(n.phone).includes(q)
+      );
+    }
+    return list;
+  }, [monthlyNeoLeads, selectedSales, visibleSalesUsers, search]);
+
+  useEffect(() => {
+    setTablePage(0);
+  }, [activeTab, search, selectedSpv, selectedSales, startMonth, endMonth]);
+
+  const activeListLength =
+    activeTab === "scorecard"
+      ? salesScorecard.length
+      : activeTab === "do"
+      ? filteredDos.length
+      : activeTab === "crosscheck"
+      ? filteredCrossCheck.length
+      : activeTab === "neocrm"
+      ? filteredNeoLeads.length
+      : filteredLogs.length;
+
+  const totalTablePages = Math.max(1, Math.ceil(activeListLength / PAGE_SIZE));
+  const safeTablePage = Math.min(tablePage, totalTablePages - 1);
+  const pageStart = safeTablePage * PAGE_SIZE;
+  const pageEnd = pageStart + PAGE_SIZE;
+
+  const pagedScorecard = useMemo(
+    () => salesScorecard.slice(pageStart, pageEnd),
+    [salesScorecard, pageStart, pageEnd]
+  );
+  const pagedDos = useMemo(
+    () => filteredDos.slice(pageStart, pageEnd),
+    [filteredDos, pageStart, pageEnd]
+  );
+  const pagedCrossCheck = useMemo(
+    () => filteredCrossCheck.slice(pageStart, pageEnd),
+    [filteredCrossCheck, pageStart, pageEnd]
+  );
+  const pagedNeoLeads = useMemo(
+    () => filteredNeoLeads.slice(pageStart, pageEnd),
+    [filteredNeoLeads, pageStart, pageEnd]
+  );
+  const pagedLogs = useMemo(
+    () => filteredLogs.slice(pageStart, pageEnd),
+    [filteredLogs, pageStart, pageEnd]
+  );
+
   const totalNeoMatched = useMemo(
     () => crossCheckedLeads.filter((l) => l.inNeoCrm).length,
     [crossCheckedLeads]
@@ -1094,7 +1165,7 @@ export default function TeamActivityPage({
             onClick={() => setActiveTab("neocrm")}
           >
             {activeTab === "neocrm" && <span className="mon-tab-dot" />}
-            Lead Neo CRM Valid ({monthlyNeoLeads.length})
+            Lead Neo CRM Valid ({filteredNeoLeads.length})
           </button>
           <button
             type="button"
@@ -1169,7 +1240,7 @@ export default function TeamActivityPage({
                 </tr>
               </thead>
               <tbody>
-                {salesScorecard.map((r) => (
+                {pagedScorecard.map((r) => (
                   <tr key={r.key}>
                     <td><b>{r.name}</b></td>
                     <td>{r.code || "-"}</td>
@@ -1193,7 +1264,7 @@ export default function TeamActivityPage({
           </div>
 
           <div className="mobile-only mob-card-list">
-            {salesScorecard.map((r) => (
+            {pagedScorecard.map((r) => (
               <div key={`mob-sc-${r.key}`} className="mob-card">
                 <div className="mob-card-head">
                   <div>
@@ -1237,7 +1308,7 @@ export default function TeamActivityPage({
                 </tr>
               </thead>
               <tbody>
-                {filteredDos.map((d, idx) => (
+                {pagedDos.map((d, idx) => (
                   <tr key={`${d.noDo}-${idx}`}>
                     <td>{d.tglDo || "-"}</td>
                     <td><b>{d.noDo || "-"}</b></td>
@@ -1265,7 +1336,7 @@ export default function TeamActivityPage({
           </div>
 
           <div className="mobile-only mob-card-list">
-            {filteredDos.map((d, idx) => (
+            {pagedDos.map((d, idx) => (
               <div key={`mob-do-${d.noDo}-${idx}`} className="mob-card">
                 <div className="mob-card-head">
                   <div>
@@ -1311,7 +1382,7 @@ export default function TeamActivityPage({
                 </tr>
               </thead>
               <tbody>
-                {filteredCrossCheck.map((l, idx) => (
+                {pagedCrossCheck.map((l, idx) => (
                   <tr key={l.id || idx}>
                     <td>
                       <b>{l.nama}</b>
@@ -1355,7 +1426,7 @@ export default function TeamActivityPage({
           </div>
 
           <div className="mobile-only mob-card-list">
-            {filteredCrossCheck.map((l, idx) => (
+            {pagedCrossCheck.map((l, idx) => (
               <div key={`mob-cc-${l.id || idx}`} className="mob-card">
                 <div className="mob-card-head">
                   <div>
@@ -1398,19 +1469,7 @@ export default function TeamActivityPage({
               </tr>
             </thead>
             <tbody>
-              {monthlyNeoLeads
-                .filter((n) => {
-                  if (!search.trim()) return true;
-                  const q = normText(search);
-                  return (
-                    normText(n.name).includes(q) ||
-                    normText(n.ownerName).includes(q) ||
-                    normText(n.createdByName).includes(q) ||
-                    normText(n.vehicleSeries).includes(q) ||
-                    normText(n.phone).includes(q)
-                  );
-                })
-                .map((n, idx) => (
+              {pagedNeoLeads.map((n, idx) => (
                   <tr key={n.id || idx}>
                     <td><b>{n.name || "-"}</b></td>
                     <td>{n.ownerName || "-"}</td>
@@ -1421,7 +1480,7 @@ export default function TeamActivityPage({
                     <td>{formatPurchaseTime(n.purchaseTime)}</td>
                   </tr>
                 ))}
-              {monthlyNeoLeads.length === 0 && (
+              {filteredNeoLeads.length === 0 && (
                 <tr>
                   <td colSpan={7} style={{ textAlign: "center", padding: 24, color: "var(--muted)" }}>
                     Belum ada data Neo CRM. Pastikan akun Neo CRM Manager sudah login di menu Pengaturan lalu klik Refresh.
@@ -1447,7 +1506,7 @@ export default function TeamActivityPage({
               </tr>
             </thead>
             <tbody>
-              {filteredLogs.slice(0, 60).map((item) => (
+              {pagedLogs.map((item) => (
                 <tr key={item.id}>
                   <td>{new Date(item.created_at).toLocaleString("id-ID")}</td>
                   <td><b>{item.user_name || "Sales"}</b></td>
@@ -1468,6 +1527,39 @@ export default function TeamActivityPage({
               )}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* Pagination 10 / Halaman */}
+      {activeListLength > 0 && (
+        <div className="pagination-bar">
+          <div>
+            Menampilkan <b>{pageStart + 1}</b>–<b>{Math.min(pageEnd, activeListLength)}</b> dari{" "}
+            <b>{activeListLength}</b> data (10 / halaman)
+          </div>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <button
+              type="button"
+              className="secondary"
+              disabled={safeTablePage === 0}
+              onClick={() => setTablePage((p) => Math.max(0, p - 1))}
+              style={{ padding: "6px 10px" }}
+            >
+              <ChevronLeft size={14} /> Prev
+            </button>
+            <span style={{ fontSize: 12, fontWeight: 600 }}>
+              Hal {safeTablePage + 1} / {totalTablePages}
+            </span>
+            <button
+              type="button"
+              className="secondary"
+              disabled={safeTablePage + 1 >= totalTablePages}
+              onClick={() => setTablePage((p) => Math.min(totalTablePages - 1, p + 1))}
+              style={{ padding: "6px 10px" }}
+            >
+              Next <ChevronRight size={14} />
+            </button>
+          </div>
         </div>
       )}
     </div>

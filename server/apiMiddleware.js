@@ -477,6 +477,8 @@ function extractDocxTags(buffer) {
   }
 }
 
+const liveSalesLocations = new Map();
+
 export async function handleApiRequest(req, res, env = {}, next = null) {
   const config = resolveConfig(env);
   const reqUrl = new URL(req.url || "/", "http://localhost");
@@ -941,6 +943,60 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
           });
           return;
         }
+      }
+
+      // --- REALTIME TRACKING LOKASI SALES ---
+      if (pathname === "/tracking/ping" && req.method === "POST") {
+        const body = await readJsonBody(req, 16 * 1024);
+        const lat = Number(body?.lat);
+        const lng = Number(body?.lng);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+          sendJson(res, 400, { error: "Koordinat GPS tidak valid." });
+          return;
+        }
+        const salesCode = String(
+          ctx.profile?.dms_sales_code || ctx.profile?.initials || ""
+        )
+          .trim()
+          .toUpperCase();
+        const item = {
+          user_id: ctx.user.id,
+          sales_code: salesCode,
+          sales_name: ctx.profile?.full_name || ctx.user.email || "Sales",
+          role: ctx.profile?.role || "sales",
+          lat,
+          lng,
+          accuracy: typeof body?.accuracy === "number" ? Math.round(body.accuracy) : null,
+          speed: typeof body?.speed === "number" ? Number(body.speed.toFixed(2)) : null,
+          updated_at: new Date().toISOString(),
+        };
+        liveSalesLocations.set(ctx.user.id, item);
+        sendJson(res, 200, { ok: true, item });
+        return;
+      }
+
+      if (pathname === "/tracking/live" && req.method === "GET") {
+        if (!["admin", "manager", "sales_manager"].includes(ctx.profile?.role)) {
+          sendJson(res, 403, { error: "Akses ditolak." });
+          return;
+        }
+        const now = Date.now();
+        const items = [];
+        for (const [uid, loc] of liveSalesLocations.entries()) {
+          const ageMs = now - new Date(loc.updated_at).getTime();
+          if (ageMs > 2 * 60 * 60_000) {
+            liveSalesLocations.delete(uid);
+            continue;
+          }
+          items.push({
+            ...loc,
+            is_online: ageMs < 2 * 60_000,
+            age_seconds: Math.max(0, Math.round(ageMs / 1000)),
+          });
+        }
+        items.sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
+        sendJson(res, 200, { items });
+        return;
       }
 
       // --- NEO CRM (XIAOSHOUYI) PROXY ---

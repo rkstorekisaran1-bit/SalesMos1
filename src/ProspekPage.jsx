@@ -383,12 +383,22 @@ export default function ProspekPage({
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         const coords = `${pos.coords.latitude.toFixed(6)}, ${pos.coords.longitude.toFixed(6)}`;
-        setActivityForm((prev) => ({ ...prev, tagging_location: coords }));
+        setActivityForm((prev) => ({
+          ...prev,
+          tagging_location: coords,
+          geo_meta: {
+            accuracy: typeof pos.coords.accuracy === "number" ? Math.round(pos.coords.accuracy) : null,
+            altitude: typeof pos.coords.altitude === "number" ? Math.round(pos.coords.altitude) : null,
+            speed: typeof pos.coords.speed === "number" ? Number(pos.coords.speed.toFixed(2)) : null,
+            captured_at: new Date().toISOString(),
+            source: "gps_browser",
+          },
+        }));
       },
       (err) => {
         setModalError("Gagal mengambil GPS: " + (err?.message || "Izin ditolak"));
       },
-      { enableHighAccuracy: true, timeout: 10000 }
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
     );
   }
 
@@ -449,6 +459,7 @@ export default function ProspekPage({
               tipe_kendaraan: activityForm.tipe_kendaraan,
               status_prospek: activityForm.status_prospek,
               tagging_location: activityForm.tagging_location,
+              geo_meta: activityForm.geo_meta || null,
               foto_konsumen: activityForm.foto_konsumen,
               foto_test_drive: activityForm.foto_test_drive,
               catatan_op: activityForm.op_summary,
