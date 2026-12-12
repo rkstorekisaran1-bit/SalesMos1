@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { createUser, getUsers, importUsers } from "./lib/users.js";
+import { Eye, EyeOff, KeyRound, Pencil, Trash2 } from "lucide-react";
+import { createUser, deleteUser, getUsers, importUsers, resetUserPassword, updateUser } from "./lib/users.js";
 
 const roleLabels = {
   admin: "Administrator",
@@ -137,6 +138,11 @@ export default function UserManagement({ profile }) {
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
   const [showForm, setShowForm] = useState(false);
+  const [editingUserId, setEditingUserId] = useState(null);
+  const [pwdModalUser, setPwdModalUser] = useState(null);
+  const [pwdModalValue, setPwdModalValue] = useState("");
+  const [showPwdModalValue, setShowPwdModalValue] = useState(false);
+  const [savingPwd, setSavingPwd] = useState(false);
   const [search, setSearch] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -287,18 +293,74 @@ export default function UserManagement({ profile }) {
     }
   }
 
+  function startEditUser(user) {
+    setMessage("");
+    setError("");
+    setEditingUserId(user.id);
+    setForm({
+      full_name: user.full_name || "",
+      username: user.username || "",
+      initials: user.initials || "",
+      dms_sales_code: user.dms_sales_code || "",
+      email: user.email || "",
+      phone: user.phone || "",
+      password: "",
+      role: user.role || "sales",
+      reports_to: user.reports_to || "",
+      is_active: user.is_active !== false,
+    });
+    setShowForm(true);
+  }
+
+  async function handleDeleteUser(user) {
+    if (!window.confirm(`Hapus akun "${user.full_name || user.email}" secara permanen?`)) {
+      return;
+    }
+    setMessage("");
+    setError("");
+    try {
+      await deleteUser(user.id);
+      setMessage(`Akun ${user.full_name || user.email} berhasil dihapus.`);
+      await loadUsers();
+    } catch (err) {
+      setError(err?.message || "Gagal menghapus pengguna.");
+    }
+  }
+
+  async function handleResetPasswordSubmit(event) {
+    event.preventDefault();
+    if (!pwdModalUser) return;
+    setMessage("");
+    setError("");
+    if (!pwdModalValue || pwdModalValue.length < 6) {
+      setError("Password baru minimal 6 karakter.");
+      return;
+    }
+    setSavingPwd(true);
+    try {
+      await resetUserPassword(pwdModalUser.id, pwdModalValue);
+      setMessage(`Password untuk ${pwdModalUser.full_name || pwdModalUser.email} berhasil diganti.`);
+      setPwdModalUser(null);
+      setPwdModalValue("");
+    } catch (err) {
+      setError(err?.message || "Gagal mengganti password pengguna.");
+    } finally {
+      setSavingPwd(false);
+    }
+  }
+
   async function handleCreateUser(event) {
     event.preventDefault();
     setMessage("");
     setError("");
 
-    if (!form.full_name.trim() || !form.email.trim() || !form.password) {
+    if (!form.full_name.trim() || !form.email.trim() || (!editingUserId && !form.password)) {
       setError("Nama lengkap, email/username, dan password wajib diisi.");
       return;
     }
 
-    if (form.password.length < 8) {
-      setError("Password minimal 8 karakter.");
+    if (form.password && form.password.length < 6) {
+      setError("Password minimal 6 karakter.");
       return;
     }
 
@@ -328,13 +390,19 @@ export default function UserManagement({ profile }) {
     setSaving(true);
 
     try {
-      await createUser(payload);
-      setMessage(`Akun ${payload.full_name} berhasil dibuat.`);
+      if (editingUserId) {
+        await updateUser(editingUserId, payload);
+        setMessage(`Akun ${payload.full_name} berhasil diperbarui.`);
+      } else {
+        await createUser(payload);
+        setMessage(`Akun ${payload.full_name} berhasil dibuat.`);
+      }
       setForm(initialForm);
+      setEditingUserId(null);
       setShowForm(false);
       await loadUsers();
     } catch (err) {
-      setError(err.message || "Gagal membuat akun pengguna.");
+      setError(err.message || (editingUserId ? "Gagal memperbarui akun pengguna." : "Gagal membuat akun pengguna."));
     } finally {
       setSaving(false);
     }
@@ -390,7 +458,15 @@ export default function UserManagement({ profile }) {
               onClick={() => {
                 setMessage("");
                 setError("");
-                setShowForm((value) => !value);
+                if (showForm) {
+                  setShowForm(false);
+                  setEditingUserId(null);
+                  setForm(initialForm);
+                } else {
+                  setEditingUserId(null);
+                  setForm(initialForm);
+                  setShowForm(true);
+                }
               }}
             >
               {showForm ? "Tutup Form" : "Tambah Pengguna"}
@@ -403,7 +479,7 @@ export default function UserManagement({ profile }) {
 
         {showForm && (
           <form className="user-form" onSubmit={handleCreateUser}>
-            <h3>Tambah Akun Pengguna</h3>
+            <h3>{editingUserId ? "Edit Akun Pengguna" : "Tambah Akun Pengguna"}</h3>
 
             <div className="user-form-grid">
               <label>
@@ -471,15 +547,15 @@ export default function UserManagement({ profile }) {
               </label>
 
               <label>
-                Password
+                {editingUserId ? "Password Baru (opsional)" : "Password"}
                 <input
                   name="password"
                   type="password"
                   value={form.password}
                   onChange={updateForm}
-                  placeholder="Minimal 8 karakter"
-                  minLength={8}
-                  required
+                  placeholder={editingUserId ? "Kosongkan jika tidak diubah" : "Minimal 6 karakter"}
+                  minLength={editingUserId ? undefined : 6}
+                  required={!editingUserId}
                 />
               </label>
 
@@ -587,6 +663,7 @@ export default function UserManagement({ profile }) {
                   <th>Atasan</th>
                   <th>Status Aktif</th>
                   <th>Login Terakhir</th>
+                  <th>Aksi</th>
                 </tr>
               </thead>
               <tbody>
@@ -595,6 +672,7 @@ export default function UserManagement({ profile }) {
                     (item) => item.id === user.reports_to
                   );
                   const active = user.is_active !== false;
+                  const isSelf = user.id === profile?.id;
 
                   return (
                     <tr key={user.id}>
@@ -612,13 +690,47 @@ export default function UserManagement({ profile }) {
                         </span>
                       </td>
                       <td>{formatDateTimeId(user.last_login_at)}</td>
+                      <td>
+                        <div className="actions">
+                          <button
+                            type="button"
+                            title="Edit pengguna"
+                            onClick={() => startEditUser(user)}
+                          >
+                            <Pencil size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            title="Ganti password pengguna"
+                            onClick={() => {
+                              setError("");
+                              setMessage("");
+                              setPwdModalUser(user);
+                              setPwdModalValue("");
+                              setShowPwdModalValue(false);
+                            }}
+                          >
+                            <KeyRound size={14} />
+                          </button>
+                          {!isSelf && (
+                            <button
+                              type="button"
+                              className="iconbtn del"
+                              title="Hapus pengguna"
+                              onClick={() => handleDeleteUser(user)}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          )}
+                        </div>
+                      </td>
                     </tr>
                   );
                 })}
 
                 {filteredUsers.length === 0 && (
                   <tr>
-                    <td colSpan="10">Tidak ada data pengguna.</td>
+                    <td colSpan="11">Tidak ada data pengguna.</td>
                   </tr>
                 )}
               </tbody>
@@ -626,6 +738,59 @@ export default function UserManagement({ profile }) {
           </div>
         )}
       </section>
+
+      {pwdModalUser && (
+        <div className="modalback">
+          <div className="modal" style={{ maxWidth: 420 }}>
+            <div className="modalhead">
+              <div>
+                <h2>Ganti Password Pengguna</h2>
+                <p>{pwdModalUser.full_name || pwdModalUser.email}</p>
+              </div>
+              <button type="button" onClick={() => setPwdModalUser(null)}>×</button>
+            </div>
+            <form onSubmit={handleResetPasswordSubmit} className="formscroll">
+              <div className="field">
+                <label>Password Baru (min. 6 karakter)</label>
+                <div style={{ position: "relative" }}>
+                  <input
+                    type={showPwdModalValue ? "text" : "password"}
+                    value={pwdModalValue}
+                    onChange={(e) => setPwdModalValue(e.target.value)}
+                    placeholder="Masukkan password baru"
+                    required
+                    style={{ paddingRight: 38 }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPwdModalValue((v) => !v)}
+                    style={{
+                      position: "absolute",
+                      right: 8,
+                      top: "50%",
+                      transform: "translateY(-50%)",
+                      border: 0,
+                      background: "none",
+                      cursor: "pointer",
+                      color: "#64748b",
+                    }}
+                  >
+                    {showPwdModalValue ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              </div>
+              <div className="modalfoot" style={{ padding: "12px 0 0", marginTop: 12 }}>
+                <button type="button" className="secondary" onClick={() => setPwdModalUser(null)}>
+                  Batal
+                </button>
+                <button type="submit" className="primary" disabled={savingPwd}>
+                  {savingPwd ? "Menyimpan..." : "Simpan Password"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

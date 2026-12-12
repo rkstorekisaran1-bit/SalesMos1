@@ -12,6 +12,9 @@ import {
   FilePlus2,
   Image as ImageIcon,
   ExternalLink,
+  ChevronLeft,
+  ChevronRight,
+  Truck,
 } from "lucide-react";
 import { getSavedOpCredentials } from "./lib/opAuth.js";
 import { extractSpkSummary } from "./lib/mosDocuments.js";
@@ -20,6 +23,9 @@ import {
   fetchSpkWithAutoLogin,
   getDefaultSpkDateRange,
 } from "./lib/spkApi.js";
+import { fetchDoWithAutoLogin } from "./lib/doApi.js";
+
+const PAGE_SIZE = 10;
 
 export default function SpkPage({
   profile,
@@ -40,6 +46,8 @@ export default function SpkPage({
   const [progressFilter, setProgressFilter] = useState("0");
   const [selectedPreset, setSelectedPreset] = useState("1"); // Default: Belum DO
   const [searchQuery, setSearchQuery] = useState("");
+  const [page, setPage] = useState(0);
+  const [doList, setDoList] = useState([]);
 
   const [fetchingSpk, setFetchingSpk] = useState(false);
   const [lockMessage, setLockMessage] = useState("");
@@ -63,14 +71,22 @@ export default function SpkPage({
     setFetchingSpk(true);
 
     try {
-      const res = await fetchSpkWithAutoLogin({
-        userId,
-        presetChoice,
-        useDateRange,
-        startDate,
-        endDate,
-        progressFilter,
-      });
+      const apiPreset = presetChoice === "sudah_do" ? "4" : presetChoice;
+      const [res, doRes] = await Promise.all([
+        fetchSpkWithAutoLogin({
+          userId,
+          presetChoice: apiPreset,
+          useDateRange,
+          startDate,
+          endDate,
+          progressFilter,
+        }),
+        fetchDoWithAutoLogin({ userId, length: 500 }).catch(() => null),
+      ]);
+
+      if (Array.isArray(doRes?.items)) {
+        setDoList(doRes.items);
+      }
 
       setHeaders(res.headers);
       setRows(res.rows);
@@ -78,7 +94,9 @@ export default function SpkPage({
       onSpkLoaded?.({ headers: res.headers, rows: res.rows });
       onOpStatusChange?.({ connected: true, locked: false, message: "Terhubung ke OP" });
       setStatusMessage(
-        `Berhasil mengambil ${res.rows.length} data SPK.`
+        presetChoice === "sudah_do"
+          ? `Berhasil memuat ${res.rows.length} SPK & menyaring yang Sudah DO.`
+          : `Berhasil mengambil ${res.rows.length} data SPK.`
       );
     } catch (err) {
       const msg = err?.message || "";
@@ -102,15 +120,52 @@ export default function SpkPage({
     }
   }, [userId]);
 
+  const doBySoMap = useMemo(() => {
+    const map = {};
+    for (const d of doList) {
+      const key = String(d.noSo || "").trim().toUpperCase();
+      if (key && !map[key]) map[key] = d;
+    }
+    return map;
+  }, [doList]);
+
   const filteredRows = useMemo(() => {
+    let base = rows;
+    if (selectedPreset === "sudah_do") {
+      base = rows.filter((item) => {
+        const s = extractSpkSummary(headers, item.cells);
+        const key = String(s.spkNo || "").trim().toUpperCase();
+        return Boolean(key && doBySoMap[key]);
+      });
+    }
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter(
+    if (!q) return base;
+    return base.filter(
       (item) =>
         item.sources.some((s) => s.toLowerCase().includes(q)) ||
         item.cells.some((c) => c.toLowerCase().includes(q))
     );
-  }, [rows, searchQuery]);
+  }, [rows, headers, selectedPreset, doBySoMap, searchQuery]);
+
+  useEffect(() => {
+    if (!hasOpCreds) return;
+    fetchDoWithAutoLogin({ userId, length: 500 })
+      .then((res) => {
+        if (Array.isArray(res?.items)) setDoList(res.items);
+      })
+      .catch(() => {});
+  }, [hasOpCreds, userId, rows.length]);
+
+  useEffect(() => {
+    setPage(0);
+  }, [searchQuery, rows.length]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages - 1);
+  const pagedRows = useMemo(
+    () => filteredRows.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE),
+    [filteredRows, safePage]
+  );
 
   if (!hasOpCreds) {
     return (
@@ -188,13 +243,20 @@ export default function SpkPage({
               <label>Status SPK</label>
               <select
                 value={selectedPreset}
-                onChange={(e) => setSelectedPreset(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSelectedPreset(val);
+                  if (val === "sudah_do") {
+                    loadAllSpkData("sudah_do");
+                  }
+                }}
               >
                 {MOS_FILTER_PRESETS.map((p) => (
                   <option key={p.key} value={p.key}>
                     {p.label}
                   </option>
                 ))}
+                <option value="sudah_do">Sudah DO</option>
                 <option value="all">Semua Gabungan (Belum DO + Pending + Batal + Semua)</option>
               </select>
             </div>
@@ -279,28 +341,43 @@ export default function SpkPage({
                 <thead>
                   <tr>
                     <th style={{ width: 52 }}>No</th>
-                    <th>Status</th>
+                    <th>Status OP &amp; DO</th>
                     <th>No. SO / Tgl</th>
                     <th>Nama Pemesan</th>
                     <th>Kendaraan</th>
-                    <th>Keterangan</th>
+                    <th>Sales / Ket.</th>
                     <th style={{ width: 170 }}>Aksi</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredRows.map((item, rIdx) => {
+                  {pagedRows.map((item, rIdx) => {
                     const s = extractSpkSummary(headers, item.cells);
-                    const tglSo = item.cells[2] || "-";
+                    const tglSo = s.spkDate || item.cells[1] || "-";
                     const ketValid = item.cells[12] || item.cells[11] || "-";
+                    const doMatch = doBySoMap[String(s.spkNo || "").trim().toUpperCase()] || null;
                     return (
-                      <tr key={rIdx}>
-                        <td>{rIdx + 1}</td>
+                      <tr key={safePage * PAGE_SIZE + rIdx}>
+                        <td>{safePage * PAGE_SIZE + rIdx + 1}</td>
                         <td>
-                          <span className="tag">{item.sources.join(" + ")}</span>
+                          {doMatch ? (
+                            <span
+                              className="sales-pill ok"
+                              title={`No DO: ${doMatch.noDo} (${doMatch.tglDo})`}
+                            >
+                              <Truck size={11} /> Sudah DO ({doMatch.noDo})
+                            </span>
+                          ) : (
+                            <span className="tag">{item.sources.join(" + ")}</span>
+                          )}
                         </td>
                         <td>
                           <b>{s.spkNo || "-"}</b>
                           <small>{tglSo}</small>
+                          {doMatch?.tglDo && (
+                            <small style={{ color: "#166534", display: "block" }}>
+                              DO: {doMatch.tglDo}
+                            </small>
+                          )}
                         </td>
                         <td className="wrap-cell">
                           <b>{s.customerName || "-"}</b>
@@ -310,6 +387,11 @@ export default function SpkPage({
                           <small>{[s.color, s.year].filter(Boolean).join(" · ") || "-"}</small>
                         </td>
                         <td className="wrap-cell">
+                          {s.salesName && (
+                            <div style={{ fontWeight: 700, fontSize: 12, color: "#2563eb" }}>
+                              Sales: {s.salesName}
+                            </div>
+                          )}
                           <small style={{ maxWidth: "none", whiteSpace: "normal" }}>{ketValid}</small>
                         </td>
                         <td>
@@ -353,21 +435,31 @@ export default function SpkPage({
             </div>
 
             <div className="mobile-only mobile-card-list">
-              {filteredRows.map((item, rIdx) => {
+              {pagedRows.map((item, rIdx) => {
                 const s = extractSpkSummary(headers, item.cells);
-                const tglSo = item.cells[2] || "-";
+                const tglSo = s.spkDate || item.cells[1] || "-";
                 const ketValid = item.cells[12] || item.cells[11] || "-";
+                const doMatch = doBySoMap[String(s.spkNo || "").trim().toUpperCase()] || null;
                 return (
-                  <div className="mobile-card" key={rIdx}>
+                  <div className="mobile-card" key={safePage * PAGE_SIZE + rIdx}>
                     <div className="mobile-card-top">
                       <div>
                         <b>{s.customerName || "Tanpa Nama"}</b>
                         <small>No. SO: {s.spkNo || "-"} · {tglSo}</small>
                       </div>
-                      <span className="tag">{item.sources.join(" + ")}</span>
+                      <div>
+                        {doMatch ? (
+                          <span className="sales-pill ok">
+                            <Truck size={11} /> Sudah DO ({doMatch.noDo})
+                          </span>
+                        ) : (
+                          <span className="tag">{item.sources.join(" + ")}</span>
+                        )}
+                      </div>
                     </div>
                     <div className="mobile-card-meta">
                       <span><b>Unit:</b> {[s.vehicleType, s.color, s.year].filter(Boolean).join(" · ") || "-"}</span>
+                      {s.salesName && <span><b>Sales:</b> {s.salesName}</span>}
                       <span><b>Ket:</b> {ketValid}</span>
                     </div>
                     <div className="mobile-card-actions">
@@ -405,6 +497,37 @@ export default function SpkPage({
                   </div>
                 );
               })}
+            </div>
+
+            <div className="pagination-bar">
+              <div>
+                Menampilkan <b>{safePage * PAGE_SIZE + 1}</b>–
+                <b>{Math.min((safePage + 1) * PAGE_SIZE, filteredRows.length)}</b> dari{" "}
+                <b>{filteredRows.length}</b> SPK (10 / halaman)
+              </div>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={safePage === 0}
+                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                  style={{ padding: "6px 10px" }}
+                >
+                  <ChevronLeft size={14} /> Prev
+                </button>
+                <span style={{ fontSize: 12, fontWeight: 600 }}>
+                  Hal {safePage + 1} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={safePage + 1 >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                  style={{ padding: "6px 10px" }}
+                >
+                  Next <ChevronRight size={14} />
+                </button>
+              </div>
             </div>
           </>
         ) : (

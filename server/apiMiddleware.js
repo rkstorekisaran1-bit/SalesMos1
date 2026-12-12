@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import https from "node:https";
+import crypto from "node:crypto";
 import PizZip from "pizzip";
 import Docxtemplater from "docxtemplater";
 import { createClient } from "@supabase/supabase-js";
@@ -33,7 +34,7 @@ const MOS_DOC_COLS =
   "id, mos_template_id, template_name, applicant_name, spk_no, vehicle_info, sales_name, form_values, form_fields, created_by, created_at, updated_at";
 const ACTIVITY_COLS =
   "id, user_id, user_name, spv_id, action, template_name, applicant_name, spk_no, details, created_at";
-const PROFILE_COLS = "id, full_name, role, reports_to";
+const PROFILE_COLS = "id, full_name, role, reports_to, dms_sales_code, initials";
 
 const rateBuckets = new Map();
 
@@ -613,6 +614,35 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
       const ctx = await requireAuth(req, res, config);
       if (!ctx) return;
 
+      // --- GANTI PASSWORD MANDIRI (UNTUK SEMUA USER TERAUTENTIKASI, TANPA PASSWORD LAMA) ---
+      if (pathname === "/auth/change-password" && req.method === "POST") {
+        const body = await readJsonBody(req, 32 * 1024);
+        const newPassword = String(body?.newPassword || "");
+
+        if (!newPassword || newPassword.length < 6) {
+          sendJson(res, 400, { error: "Password baru minimal 6 karakter." });
+          return;
+        }
+
+        const { data: updatedUser, error: updateErr } = await ctx.supabase.auth.updateUser({
+          password: newPassword,
+        });
+
+        if (updateErr) {
+          sendJson(res, 400, {
+            error: updateErr.message || "Gagal memperbarui password.",
+          });
+          return;
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          email: updatedUser?.user?.email || ctx.user.email,
+          message: "Password berhasil diperbarui.",
+        });
+        return;
+      }
+
       // --- CRM SO VALIDATION (Server-side dengan CRM_Account & CRM_PWD) ---
       if (pathname === "/crm/so-validation" && req.method === "GET") {
         const soNumber = String(reqUrl.searchParams.get("soNumber") || "")
@@ -693,6 +723,730 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
 
         sendJson(res, 200, { soNumber, record: records[0] });
         return;
+      }
+
+      // --- MONITORING AKTIVITAS SALES (SUPABASE DINAMIS + WEBP STORAGE) ---
+      if (pathname.startsWith("/monitoring/")) {
+        const isManagerOrAdmin = ["admin", "manager", "sales_manager"].includes(
+          String(ctx.profile?.role || "").toLowerCase()
+        );
+        const userSalesCode = String(
+          ctx.profile?.dms_sales_code || ctx.profile?.initials || ""
+        )
+          .trim()
+          .toUpperCase();
+
+        const isMissingMonitoringTable = (err) => {
+          const msg = String(err?.message || err?.details || "").toLowerCase();
+          return (
+            err?.code === "42P01" ||
+            err?.code === "PGRST205" ||
+            msg.includes("does not exist") ||
+            msg.includes("could not find the table")
+          );
+        };
+
+        if (pathname === "/monitoring/templates" && req.method === "GET") {
+          const { data, error } = await ctx.supabase
+            .from("monitoring_templates")
+            .select("id, slug, title, description, fields, sort_order, active")
+            .eq("active", true)
+            .order("sort_order", { ascending: true });
+
+          if (error) {
+            if (isMissingMonitoringTable(error)) {
+              sendJson(res, 200, {
+                migrated: false,
+                items: [],
+                userSalesCode,
+                debugError: `${error?.code || ""} ${error?.message || ""}`.trim(),
+              });
+              return;
+            }
+            throw error;
+          }
+
+          let spvName = "";
+          if (ctx.profile?.reports_to) {
+            const { data: spv } = await ctx.supabase
+              .from("profiles")
+              .select("full_name")
+              .eq("id", ctx.profile.reports_to)
+              .maybeSingle();
+            spvName = String(spv?.full_name || "");
+          }
+
+          sendJson(res, 200, {
+            migrated: true,
+            items: data || [],
+            userSalesCode,
+            spvName,
+          });
+          return;
+        }
+
+        if (pathname === "/monitoring/templates" && req.method === "POST") {
+          if (!isManagerOrAdmin) {
+            sendJson(res, 403, { error: "Hanya Admin / SPV yang dapat menambah event monitoring." });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const title = String(body?.title || "").trim();
+          const slug = String(body?.slug || title)
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "_")
+            .replace(/^_+|_+$/g, "");
+          const fields = Array.isArray(body?.fields) ? body.fields : [];
+          if (!title || !slug || fields.length === 0) {
+            sendJson(res, 400, { error: "Judul event dan minimal 1 kolom wajib diisi." });
+            return;
+          }
+
+          const { data, error } = await ctx.supabase
+            .from("monitoring_templates")
+            .insert({
+              slug,
+              title,
+              description: String(body?.description || "").trim() || null,
+              fields,
+              sort_order: Number(body?.sort_order || 99),
+              created_by: ctx.user.id,
+            })
+            .select("id, slug, title, description, fields, sort_order, active")
+            .single();
+
+          if (error) throw error;
+          sendJson(res, 201, { item: data });
+          return;
+        }
+
+        if (pathname === "/monitoring/entries" && req.method === "GET") {
+          const slug = String(reqUrl.searchParams.get("slug") || "").trim();
+          const requestedCode = String(reqUrl.searchParams.get("salesCode") || "")
+            .trim()
+            .toUpperCase();
+          const effectiveCode = isManagerOrAdmin ? requestedCode : userSalesCode;
+          const limit = parseLimit(reqUrl.searchParams.get("limit"), 200);
+          const offset = parseOffset(reqUrl.searchParams.get("offset"));
+
+          let query = ctx.supabase
+            .from("monitoring_entries")
+            .select("id, template_id, template_slug, sales_code, sales_name, spv_name, activity_date, data, created_by, created_at")
+            .order("activity_date", { ascending: false })
+            .range(offset, offset + limit - 1);
+
+          if (slug) query = query.eq("template_slug", slug);
+          if (effectiveCode) query = query.ilike("sales_code", effectiveCode);
+
+          const { data, error } = await query;
+          if (error) {
+            if (isMissingMonitoringTable(error)) {
+              sendJson(res, 200, {
+                migrated: false,
+                items: [],
+                debugError: `${error?.code || ""} ${error?.message || ""}`.trim(),
+              });
+              return;
+            }
+            throw error;
+          }
+
+          sendJson(res, 200, { migrated: true, items: data || [] });
+          return;
+        }
+
+        if (pathname === "/monitoring/entries" && req.method === "POST") {
+          const body = await readJsonBody(req);
+          const templateSlug = String(body?.template_slug || "").trim();
+          if (!templateSlug) {
+            sendJson(res, 400, { error: "Jenis event (template_slug) wajib diisi." });
+            return;
+          }
+
+          const payload = {
+            template_id: body?.template_id || null,
+            template_slug: templateSlug,
+            sales_code: String(body?.sales_code || userSalesCode || "").trim().toUpperCase() || null,
+            sales_name: String(body?.sales_name || ctx.profile?.full_name || "").trim() || null,
+            spv_name: String(body?.spv_name || "").trim() || null,
+            activity_date: body?.activity_date || new Date().toISOString(),
+            data: body?.data && typeof body.data === "object" ? body.data : {},
+            created_by: ctx.user.id,
+          };
+
+          const { data, error } = await ctx.supabase
+            .from("monitoring_entries")
+            .insert(payload)
+            .select("id, template_id, template_slug, sales_code, sales_name, spv_name, activity_date, data, created_by, created_at")
+            .single();
+
+          if (error) throw error;
+          sendJson(res, 201, { item: data });
+          return;
+        }
+
+        const entryMatch = pathname.match(/^\/monitoring\/entries\/([^/]+)$/);
+        if (entryMatch && req.method === "DELETE") {
+          const entryId = entryMatch[1];
+          if (!isUuid(entryId)) {
+            sendJson(res, 400, { error: "ID aktivitas tidak valid." });
+            return;
+          }
+          const { data, error } = await ctx.supabase
+            .from("monitoring_entries")
+            .delete()
+            .eq("id", entryId)
+            .select("id");
+          if (error) throw error;
+          if (!data?.length) {
+            sendJson(res, 404, { error: "Data tidak ditemukan atau tidak memiliki izin hapus." });
+            return;
+          }
+          sendJson(res, 200, { deletedId: data[0].id });
+          return;
+        }
+
+        if (pathname === "/monitoring/upload" && req.method === "POST") {
+          const body = await readJsonBody(req, 6 * 1024 * 1024);
+          const base64 = String(body?.base64 || "").trim();
+          const slug = String(body?.slug || "general").replace(/[^a-z0-9_-]/gi, "_");
+          if (!base64) {
+            sendJson(res, 400, { error: "Data gambar WebP kosong." });
+            return;
+          }
+          const buf = Buffer.from(base64, "base64");
+          const fileName = `${slug}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}.webp`;
+
+          const { error: upErr } = await ctx.supabase.storage
+            .from("monitoring-media")
+            .upload(fileName, buf, {
+              contentType: "image/webp",
+              upsert: false,
+            });
+
+          if (upErr) {
+            sendJson(res, 400, {
+              error: upErr.message || "Gagal upload gambar WebP ke Supabase Storage.",
+            });
+            return;
+          }
+
+          const { data: pub } = ctx.supabase.storage
+            .from("monitoring-media")
+            .getPublicUrl(fileName);
+
+          sendJson(res, 200, {
+            url: pub?.publicUrl || "",
+            path: fileName,
+          });
+          return;
+        }
+      }
+
+      // --- NEO CRM (XIAOSHOUYI) PROXY ---
+      if (pathname.startsWith("/neocrm/")) {
+        const body = req.method === "POST" ? await readJsonBody(req) : {};
+
+        function collectCookies(resObj, jar) {
+          const rawSet =
+            typeof resObj.headers.getSetCookie === "function"
+              ? resObj.headers.getSetCookie()
+              : [];
+          for (const line of rawSet) {
+            const parts = String(line || "").split(";");
+            const pair = parts[0] || "";
+            const eq = pair.indexOf("=");
+            if (eq <= 0) continue;
+            const k = pair.slice(0, eq).trim();
+            const v = pair.slice(eq + 1).trim();
+            const isExpired =
+              /1970|max-age\s*=\s*0/i.test(line) || v === "" || v === '""';
+            if (isExpired) {
+              jar.delete(k);
+            } else {
+              jar.set(k, v);
+            }
+          }
+        }
+
+        function jarToHeader(jar) {
+          return Array.from(jar.entries())
+            .map(([k, v]) => `${k}=${v}`)
+            .join("; ");
+        }
+
+        async function followRedirects(startUrl, jar, maxHops = 8) {
+          let nextUrl = startUrl;
+          for (let hop = 0; hop < maxHops && nextUrl; hop += 1) {
+            const hopRes = await fetch(nextUrl, {
+              redirect: "manual",
+              headers: { Cookie: jarToHeader(jar) },
+            });
+            collectCookies(hopRes, jar);
+            const loc = hopRes.headers.get("location");
+            if (!loc) break;
+            nextUrl = loc.startsWith("http") ? loc : new URL(loc, nextUrl).toString();
+          }
+          return nextUrl;
+        }
+
+        async function loginToNeoCrm(email, password) {
+          const jar = new Map();
+          // Mulai dari prm-p10 agar cookie awal PRM & URL OAuth2 PRM terbentuk
+          const prmEntry = "https://prm-p10.xiaoshouyi.com/neologin/skip/v2/global/login/info";
+          const authUrl = await followRedirects(prmEntry, jar, 4);
+
+          const keyRes = await fetch("https://login-p10.xiaoshouyi.com/auc/passport/password-key", {
+            headers: { Cookie: jarToHeader(jar) },
+          });
+          collectCookies(keyRes, jar);
+          const keyJson = await keyRes.json().catch(() => ({}));
+          const b64Key = String(keyJson?.result?.key || "").trim();
+          if (!b64Key) {
+            throw new Error("Gagal mengambil kunci enkripsi login Neo CRM.");
+          }
+
+          const pem = `-----BEGIN PUBLIC KEY-----\n${b64Key.match(/.{1,64}/g).join("\n")}\n-----END PUBLIC KEY-----`;
+          const encryptedPwd = crypto
+            .publicEncrypt(
+              { key: pem, padding: crypto.constants.RSA_PKCS1_PADDING },
+              Buffer.from(String(password), "utf8")
+            )
+            .toString("base64");
+
+          const loginForm = new URLSearchParams({
+            login_name: String(email).trim(),
+            login_type: "web",
+            password: encryptedPwd,
+          });
+          const loginRes = await fetch("https://login-p10.xiaoshouyi.com/auc/login", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded",
+              Cookie: jarToHeader(jar),
+              Origin: "https://login-p10.xiaoshouyi.com",
+              Referer: authUrl || "https://login-p10.xiaoshouyi.com/",
+            },
+            body: loginForm.toString(),
+          });
+          collectCookies(loginRes, jar);
+          const loginJson = await loginRes.json().catch(() => ({}));
+          if (String(loginJson?.scode) !== "200" || !loginJson?.result?.passport_id) {
+            throw new Error(
+              loginJson?.error_msg ||
+                loginJson?.msg ||
+                "Login Neo CRM gagal. Periksa email & password Neo CRM."
+            );
+          }
+
+          const tenant = Array.isArray(loginJson.result.tenant_list)
+            ? loginJson.result.tenant_list[0]
+            : null;
+          if (!tenant?.id) {
+            throw new Error("Tenant PT Chery Sales Indonesia tidak ditemukan pada akun ini.");
+          }
+
+          const codePayload = {
+            user_type: String(tenant.user_type || "1"),
+            encryption_key: String(tenant.encryptionKey || ""),
+            tenant_id: String(tenant.id),
+            passport_id: Number(loginJson.result.passport_id) || loginJson.result.passport_id,
+            login_type: "web",
+          };
+          const codeRes = await fetch("https://login-p10.xiaoshouyi.com/auc/oauth2/authorize-code", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json, text/plain, */*",
+              Cookie: jarToHeader(jar),
+              Origin: "https://login-p10.xiaoshouyi.com",
+              Referer: authUrl || "https://login-p10.xiaoshouyi.com/",
+            },
+            body: JSON.stringify(codePayload),
+          });
+          collectCookies(codeRes, jar);
+          const codeJson = await codeRes.json().catch(() => ({}));
+          let nextUrl =
+            (typeof codeJson?.result === "string" && codeJson.result) ||
+            codeJson?.result?.redirectUrl ||
+            codeJson?.result?.redirect_uri ||
+            codeJson?.result?.url ||
+            "";
+          if (!nextUrl && codeJson?.result?.code) {
+            nextUrl = `https://prm-p10.xiaoshouyi.com/neologin/skip/v2/auc/oauth2/token/info?code=${encodeURIComponent(
+              codeJson.result.code
+            )}`;
+          }
+          if (!nextUrl) {
+            throw new Error(
+              codeJson?.error_msg || "Gagal mendapatkan redirectUrl otorisasi Neo CRM."
+            );
+          }
+
+          // Ikuti redirect agar cookie sesi PRM terbentuk
+          await followRedirects(nextUrl, jar, 8);
+
+          return jarToHeader(jar);
+        }
+
+        if (pathname === "/neocrm/login" && req.method === "POST") {
+          const email = String(body?.email || "").trim();
+          const password = String(body?.password || "");
+          if (!email || !password) {
+            sendJson(res, 400, { error: "Email dan password Neo CRM wajib diisi." });
+            return;
+          }
+          let cookie = "";
+          try {
+            cookie = await loginToNeoCrm(email, password);
+          } catch (loginErr) {
+            sendJson(res, 401, {
+              error: loginErr?.message || "Gagal login ke Neo CRM.",
+            });
+            return;
+          }
+          const r = await fetch(
+            "https://prm-p10.xiaoshouyi.com/rest/bff/v3.0/neoui/form/actions/joinLink?ps=depart",
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/plain, */*",
+                Cookie: cookie,
+                Origin: "https://prm-p10.xiaoshouyi.com",
+                Referer: "https://prm-p10.xiaoshouyi.com/",
+              },
+              body: JSON.stringify({
+                entityApiKey: "lead",
+                entityData: { status: 1, entityType: 11010001100001 },
+                referItemApiKey: "dimDepart",
+              }),
+            }
+          );
+          const data = await r.json().catch(() => ({}));
+          const defaults = data?.data?.defaultValues || {};
+          if (r.ok && defaults?.ownerId?.id) {
+            sendJson(res, 200, {
+              ok: true,
+              cookie,
+              owner: defaults.ownerId,
+              dimDepart: defaults.dimDepart || null,
+            });
+            return;
+          }
+
+          // Fallback: cek endpoint getOpportunitySourceOptions jika joinLink tidak mengembalikan defaultValues
+          const optRes = await fetch(
+            "https://prm-p10.xiaoshouyi.com/rest/data/v2.0/xobjects/stage/actions/getOpportunitySourceOptions",
+            {
+              method: "GET",
+              headers: {
+                Accept: "application/json, text/plain, */*",
+                Cookie: cookie,
+                Origin: "https://prm-p10.xiaoshouyi.com",
+                Referer: "https://prm-p10.xiaoshouyi.com/",
+              },
+            }
+          );
+          const optJson = await optRes.json().catch(() => ({}));
+          if (optRes.ok && String(optJson?.code) === "200") {
+            sendJson(res, 200, {
+              ok: true,
+              cookie,
+              owner: { id: "", name: email },
+              dimDepart: null,
+            });
+            return;
+          }
+
+          sendJson(res, 401, {
+            error:
+              data?.msg ||
+              data?.errorInfo ||
+              optJson?.msg ||
+              `Gagal memverifikasi sesi Neo CRM (status ${r.status}/${optRes.status}): ${JSON.stringify(
+                data
+              ).slice(0, 180)}`,
+          });
+          return;
+        }
+
+        let neoCookie = String(
+          req.headers["x-neocrm-cookie"] ||
+            body?.cookie ||
+            env.NEOCRM_COOKIE ||
+            process.env.NEOCRM_COOKIE ||
+            ""
+        ).trim();
+
+        if (!neoCookie && body?.email && body?.password) {
+          neoCookie = await loginToNeoCrm(body.email, body.password);
+        }
+
+        if (!neoCookie) {
+          sendJson(res, 400, {
+            error: "Akun Neo CRM (Email & Password) belum diatur. Silakan atur di menu Pengaturan.",
+          });
+          return;
+        }
+
+        const neoHeaders = {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/plain, */*",
+          Cookie: neoCookie,
+          Origin: "https://prm-p10.xiaoshouyi.com",
+          Referer: "https://prm-p10.xiaoshouyi.com/",
+        };
+
+        if (pathname === "/neocrm/test" && req.method === "POST") {
+          const r = await fetch(
+            "https://prm-p10.xiaoshouyi.com/rest/bff/v3.0/neoui/form/actions/joinLink?ps=depart",
+            {
+              method: "POST",
+              headers: neoHeaders,
+              body: JSON.stringify({
+                entityApiKey: "lead",
+                entityData: { status: 1, entityType: 11010001100001 },
+                referItemApiKey: "dimDepart",
+              }),
+            }
+          );
+          const data = await r.json().catch(() => ({}));
+          const defaults = data?.data?.defaultValues || {};
+          if (!r.ok || !defaults?.ownerId?.id) {
+            sendJson(res, 401, {
+              error:
+                data?.msg ||
+                data?.errorInfo ||
+                "Cookie Neo CRM tidak valid atau sudah kedaluwarsa. Silakan perbarui di Pengaturan.",
+            });
+            return;
+          }
+          sendJson(res, 200, {
+            ok: true,
+            owner: defaults.ownerId,
+            dimDepart: defaults.dimDepart || null,
+          });
+          return;
+        }
+
+        if (pathname === "/neocrm/options" && req.method === "POST") {
+          const [srcRes, catRes] = await Promise.all([
+            fetch(
+              "https://prm-p10.xiaoshouyi.com/rest/data/v2.0/xobjects/stage/actions/getOpportunitySourceOptions",
+              { method: "GET", headers: neoHeaders }
+            ).then((r) => r.json().catch(() => ({}))),
+            fetch(
+              "https://prm-p10.xiaoshouyi.com/rest/bff/v3.0/neoui/table/search?entityApiKey=productCategory&skipTotalSize=true",
+              {
+                method: "POST",
+                headers: neoHeaders,
+                body: JSON.stringify({ pageNo: 1, pageSize: 50 }),
+              }
+            ).then((r) => r.json().catch(() => ({}))),
+          ]);
+
+          const sources = Array.isArray(srcRes?.data) ? srcRes.data : [];
+          const rawCats =
+            catRes?.data?.records ||
+            catRes?.data?.data ||
+            catRes?.data?.list ||
+            (Array.isArray(catRes?.data) ? catRes.data : []);
+          const vehicleSeries = (Array.isArray(rawCats) ? rawCats : [])
+            .map((item) => ({
+              id: String(item.id || item.value || ""),
+              name: String(
+                item.categoryName ||
+                  item.name ||
+                  item.productCategoryName ||
+                  item.label ||
+                  ""
+              ).trim(),
+            }))
+            .filter((x) => x.id && x.name);
+
+          sendJson(res, 200, { sources, vehicleSeries });
+          return;
+        }
+
+        if (pathname === "/neocrm/check-leads" && req.method === "POST") {
+          const useViewAll = Boolean(body?.viewAll);
+          const pageSize = Math.min(200, Math.max(20, Number(body?.pageSize) || 100));
+          const maxPages = useViewAll ? 5 : 1;
+          const allRecords = [];
+
+          for (let pageNo = 1; pageNo <= maxPages; pageNo += 1) {
+            const searchBody = useViewAll
+              ? {
+                  maxDisplayCount: 5000,
+                  dataView: "lead_view_all",
+                  conditions: [],
+                  page: { pageNo, pageSize },
+                  sort: [{ sortdatafield: "createdAt", sortorder: "desc" }],
+                  extParams: { refreshTime: Date.now() },
+                  ...(body?.keyword ? { keyword: String(body.keyword) } : {}),
+                }
+              : {
+                  pageNo,
+                  pageSize,
+                  ...(body?.keyword ? { keyword: String(body.keyword) } : {}),
+                };
+
+            const searchRes = await fetch(
+              "https://prm-p10.xiaoshouyi.com/rest/bff/v3.0/neoui/table/search?entityApiKey=lead&skipTotalSize=true",
+              {
+                method: "POST",
+                headers: neoHeaders,
+                body: JSON.stringify(searchBody),
+              }
+            );
+            const payload = await searchRes.json().catch(() => ({}));
+            if (!searchRes.ok) {
+              if (pageNo === 1) {
+                sendJson(res, searchRes.status, {
+                  error: payload?.msg || "Gagal mengecek daftar lead di Neo CRM.",
+                });
+                return;
+              }
+              break;
+            }
+            const batch =
+              payload?.data?.records ||
+              payload?.data?.data ||
+              payload?.data?.list ||
+              (Array.isArray(payload?.data) ? payload.data : []);
+            if (!Array.isArray(batch) || batch.length === 0) break;
+            allRecords.push(...batch);
+            if (batch.length < pageSize) break;
+          }
+          const records = allRecords;
+          const ownerFilter = useViewAll ? "" : String(body?.ownerId || "").trim();
+          const pickLabel = (v, fallbackLabel = "") => {
+            if (v && typeof v === "object") {
+              return String(v.name || v.label || v.title || fallbackLabel || "").trim();
+            }
+            return String(fallbackLabel || v || "").trim();
+          };
+          const existing = (Array.isArray(records) ? records : [])
+            .map((rec) => {
+              const recOwnerId = String(
+                rec.ownerId?.id || rec.ownerIdObject?.id || rec.ownerId || rec.owner?.id || ""
+              ).trim();
+              const recOwnerName = pickLabel(
+                (rec.ownerId && typeof rec.ownerId === "object" ? rec.ownerId : null) ||
+                  rec.ownerIdObject ||
+                  rec.owner,
+                rec.ownerIdLabel ||
+                  rec.ownerId_name ||
+                  rec.ownerName ||
+                  rec.owner_name ||
+                  ""
+              );
+              const recCreatedByName = pickLabel(
+                (rec.createdBy && typeof rec.createdBy === "object" ? rec.createdBy : null) ||
+                  rec.createdByObject,
+                rec.createdByLabel ||
+                  rec.createdBy_name ||
+                  rec.createdByName ||
+                  ""
+              );
+              return {
+                id: String(rec.id || ""),
+                name: String(rec.name || rec.leadName || "").trim(),
+                phone: String(rec.phone || rec.mobile || "").trim(),
+                email: String(rec.email || "").trim(),
+                ownerId: recOwnerId,
+                ownerName: recOwnerName,
+                createdByName: recCreatedByName,
+                vehicleSeries: pickLabel(
+                  rec.vehicleseries__c || rec.vehicleseries__cObject,
+                  rec.vehicleseries__cLabel || rec.vehicleseries__c_name || ""
+                ),
+                leadSource: pickLabel(
+                  rec.leadSourceId || rec.leadSourceIdObject,
+                  rec.leadSourceIdLabel || rec.leadSourceId_name || rec.leadSourceName || ""
+                ),
+                purchaseTime: pickLabel(
+                  rec.purchase_time_frame__c || rec.purchase_time_frame__cObject,
+                  rec.purchase_time_frame__cLabel || rec.purchase_time_frame__c_name || ""
+                ),
+                leadLevel: pickLabel(
+                  rec.leads_level__c || rec.leads_level__cObject,
+                  rec.leads_level__cLabel || rec.leads_level__c_name || ""
+                ),
+                createdAt: rec.createdAt || rec.createdTime || null,
+              };
+            })
+            .filter((item) => !ownerFilter || !item.ownerId || item.ownerId === ownerFilter);
+          sendJson(res, 200, { items: existing });
+          return;
+        }
+
+        if (pathname === "/neocrm/leads" && req.method === "POST") {
+          const lead = body?.lead || {};
+          if (!String(lead.name || "").trim() || !String(lead.phone || "").trim()) {
+            sendJson(res, 400, { error: "Nama dan No. HP wajib diisi untuk Neo CRM." });
+            return;
+          }
+
+          const masterPayload = {
+            status: 1,
+            financial_data_consent__c: 0,
+            marketing_data_consent__c: 0,
+            isBelongDealer__c: 0,
+            Follow_up_times__c: 0,
+            SalesStage__c: 1,
+            contacted_by_phone_or_whatsApp__c: 1,
+            dealer_sells_ev__c: 1,
+            doNotDisturb: 0,
+            entityType: 11010001100001,
+            isDmsSynced__c: 0,
+            isSendEmail__c: 4,
+            lead_channel__c: 1,
+            pre_booking_flag__c: 0,
+            pre_booking_status__c: 1,
+            verification_status__c: 1,
+            visited_the_showroom__c: 1,
+            name: String(lead.name).trim(),
+            phone: String(lead.phone).trim(),
+            email: lead.email ? String(lead.email).trim() : null,
+            gender: Number(lead.gender || 1),
+            vehicleseries__c: lead.vehicleseries__c ? Number(lead.vehicleseries__c) || lead.vehicleseries__c : null,
+            purchase_time_frame__c: Number(lead.purchase_time_frame__c || 6),
+            leads_level__c: Number(lead.leads_level__c || 3),
+            leadSourceId: lead.leadSourceId ? Number(lead.leadSourceId) || lead.leadSourceId : 4088257307400666,
+            comment: lead.comment ? String(lead.comment).trim() : null,
+            ...(lead.ownerId ? { ownerId: String(lead.ownerId) } : {}),
+            ...(lead.dimDepart ? { dimDepart: Number(lead.dimDepart) || lead.dimDepart } : {}),
+          };
+
+          const createRes = await fetch(
+            "https://prm-p10.xiaoshouyi.com/rest/data/v2.0/xobjects/lead/masterdetails",
+            {
+              method: "POST",
+              headers: neoHeaders,
+              body: JSON.stringify({
+                details: [],
+                master: masterPayload,
+                options: { execMode: "ANY_INVALID_STOP" },
+              }),
+            }
+          );
+          const result = await createRes.json().catch(() => ({}));
+          if (!createRes.ok || (result?.code && String(result.code) !== "200")) {
+            sendJson(res, createRes.ok ? 400 : createRes.status, {
+              error:
+                result?.msg ||
+                result?.errorInfo ||
+                result?.message ||
+                "Gagal mengirim lead ke Neo CRM.",
+              detail: result,
+            });
+            return;
+          }
+          sendJson(res, 200, { ok: true, result });
+          return;
+        }
       }
 
       // --- RAPID OCR PROXY (untuk Vercel -> RapidOCR service eksternal gratis) ---
@@ -1129,6 +1883,92 @@ export async function handleApiRequest(req, res, env = {}, next = null) {
       }
 
       // --- USER MANAGEMENT ---
+      if (pathname.startsWith("/users/") && req.method === "PUT") {
+        if (!["admin", "manager", "sales_manager"].includes(ctx.profile.role)) {
+          sendJson(res, 403, { error: "Akses ditolak." });
+          return;
+        }
+        const targetId = decodeURIComponent(pathname.slice("/users/".length)).replace(/\/+$/, "");
+        const body = await readJsonBody(req);
+        const { data, error } = await ctx.supabase.rpc("admin_update_user", {
+          p_user_id: targetId,
+          p_full_name: String(body?.full_name || ""),
+          p_role: String(body?.role || ""),
+          p_reports_to: body?.reports_to || null,
+          p_username: body?.username ? String(body.username) : null,
+          p_initials: body?.initials ? String(body.initials) : null,
+          p_dms_sales_code: body?.dms_sales_code ? String(body.dms_sales_code) : null,
+          p_phone: body?.phone ? String(body.phone) : null,
+          p_is_active: body?.is_active !== false,
+          p_email: body?.email ? String(body.email) : null,
+          p_password: body?.password ? String(body.password) : null,
+        });
+        if (error) {
+          sendJson(res, 400, {
+            error:
+              error.message?.includes("admin_update_user")
+                ? "Jalankan file supabase/migration_users_manage_actions.sql di Supabase SQL Editor terlebih dahulu."
+                : error.message || "Gagal memperbarui akun pengguna.",
+          });
+          return;
+        }
+        sendJson(res, 200, data || { ok: true });
+        return;
+      }
+
+      if (pathname.startsWith("/users/") && pathname.endsWith("/password") && req.method === "POST") {
+        if (!["admin", "manager", "sales_manager"].includes(ctx.profile.role)) {
+          sendJson(res, 403, { error: "Akses ditolak." });
+          return;
+        }
+        const targetId = decodeURIComponent(
+          pathname.slice("/users/".length, -"/password".length)
+        ).replace(/\/+$/, "");
+        const body = await readJsonBody(req);
+        const newPwd = String(body?.password || "");
+        if (!newPwd || newPwd.length < 6) {
+          sendJson(res, 400, { error: "Password baru minimal 6 karakter." });
+          return;
+        }
+        const { data, error } = await ctx.supabase.rpc("admin_reset_user_password", {
+          p_user_id: targetId,
+          p_new_password: newPwd,
+        });
+        if (error) {
+          sendJson(res, 400, {
+            error:
+              error.message?.includes("admin_reset_user_password")
+                ? "Jalankan file supabase/migration_users_manage_actions.sql di Supabase SQL Editor terlebih dahulu."
+                : error.message || "Gagal mengganti password pengguna.",
+          });
+          return;
+        }
+        sendJson(res, 200, data || { ok: true });
+        return;
+      }
+
+      if (pathname.startsWith("/users/") && req.method === "DELETE") {
+        if (!["admin", "manager", "sales_manager"].includes(ctx.profile.role)) {
+          sendJson(res, 403, { error: "Akses ditolak." });
+          return;
+        }
+        const targetId = decodeURIComponent(pathname.slice("/users/".length)).replace(/\/+$/, "");
+        const { data, error } = await ctx.supabase.rpc("admin_delete_user", {
+          p_user_id: targetId,
+        });
+        if (error) {
+          sendJson(res, 400, {
+            error:
+              error.message?.includes("admin_delete_user")
+                ? "Jalankan file supabase/migration_users_manage_actions.sql di Supabase SQL Editor terlebih dahulu."
+                : error.message || "Gagal menghapus akun pengguna.",
+          });
+          return;
+        }
+        sendJson(res, 200, data || { ok: true });
+        return;
+      }
+
       if (pathname === "/users" && req.method === "GET") {
         if (!["admin", "manager", "sales_manager"].includes(ctx.profile.role)) {
           sendJson(res, 403, { error: "Akses ditolak." });

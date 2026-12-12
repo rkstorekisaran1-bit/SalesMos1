@@ -9,7 +9,7 @@ import {
   PlugZap,
   Trash2,
 } from "lucide-react";
-import { isApiCloudConfigured } from "./lib/apiClient.js";
+import { apiRequest, isApiCloudConfigured } from "./lib/apiClient.js";
 import {
   clearOpCredentials,
   getSavedDefaultCity,
@@ -18,6 +18,12 @@ import {
   saveDefaultCity,
   saveOpCredentials,
 } from "./lib/opAuth.js";
+import {
+  clearNeoCrmConfig,
+  getSavedNeoCrmConfig,
+  loginNeoCrm,
+  saveNeoCrmConfig,
+} from "./lib/neoCrmApi.js";
 
 const roleLabels = {
   admin: "Administrator",
@@ -48,6 +54,64 @@ export default function SettingsPage({
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [lockMessage, setLockMessage] = useState("");
+
+  const initialNeo = getSavedNeoCrmConfig(userId);
+  const [neoEmail, setNeoEmail] = useState(initialNeo.email);
+  const [neoPassword, setNeoPassword] = useState(initialNeo.password);
+
+  // Ganti Password Akun (Semua Role, tanpa password lama)
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [showPwdForm, setShowPwdForm] = useState(false);
+  const [savingPwd, setSavingPwd] = useState(false);
+
+  async function handleChangePassword(e) {
+    e.preventDefault();
+    setNotice("");
+    setError("");
+    if (!newPassword || !confirmPassword) {
+      setError("Isi password baru dan konfirmasi password baru.");
+      return;
+    }
+    if (newPassword.length < 6) {
+      setError("Password baru minimal 6 karakter.");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError("Konfirmasi password baru tidak sama.");
+      return;
+    }
+    setSavingPwd(true);
+    try {
+      const res = await apiRequest("/api/auth/change-password", {
+        method: "POST",
+        body: { newPassword },
+      });
+      setNewPassword("");
+      setConfirmPassword("");
+      setNotice(res?.message || "Password akun berhasil diperbarui.");
+    } catch (err) {
+      setError(err?.message || "Gagal mengganti password akun.");
+    } finally {
+      setSavingPwd(false);
+    }
+  }
+  const [showNeoPassword, setShowNeoPassword] = useState(false);
+  const [neoInfo, setNeoInfo] = useState(initialNeo);
+  const [testingNeo, setTestingNeo] = useState(false);
+  const [neoNotice, setNeoNotice] = useState("");
+  const [neoError, setNeoError] = useState("");
+
+  React.useEffect(() => {
+    const creds = getSavedOpCredentials(userId);
+    setOpUsername(creds.username);
+    setOpPassword(creds.password);
+    setDefaultCity(getSavedDefaultCity(userId));
+    const neo = getSavedNeoCrmConfig(userId);
+    setNeoEmail(neo.email);
+    setNeoPassword(neo.password);
+    setNeoInfo(neo);
+  }, [userId]);
 
   const isAdmin = role === "admin";
   const isManagerOrAdmin = role === "admin" || role === "sales_manager";
@@ -102,6 +166,53 @@ export default function SettingsPage({
     setError("");
     setLockMessage("");
     onOpStatusChange?.({ connected: false, locked: false, message: "Belum diatur" });
+  }
+
+  async function handleSaveAndTestNeo(event) {
+    event.preventDefault();
+    setNeoNotice("");
+    setNeoError("");
+    if (!neoEmail.trim() || !neoPassword) {
+      setNeoError("Email dan password Neo CRM wajib diisi.");
+      return;
+    }
+    setTestingNeo(true);
+    const baseCfg = {
+      ...getSavedNeoCrmConfig(userId),
+      email: neoEmail.trim(),
+      password: neoPassword,
+    };
+    saveNeoCrmConfig(userId, baseCfg);
+    try {
+      const res = await loginNeoCrm(neoEmail.trim(), neoPassword);
+      const nextCfg = {
+        email: neoEmail.trim(),
+        password: neoPassword,
+        cookie: String(res?.cookie || ""),
+        ownerId: String(res?.owner?.id || ""),
+        ownerName: String(res?.owner?.name || ""),
+        dimDepart: String(res?.dimDepart?.id || ""),
+        dimDepartName: String(res?.dimDepart?.name || ""),
+      };
+      saveNeoCrmConfig(userId, nextCfg);
+      setNeoInfo(nextCfg);
+      setNeoNotice(
+        `Terhubung ke Neo CRM sebagai ${nextCfg.ownerName || "-"} (${nextCfg.dimDepartName || "-"}).`
+      );
+    } catch (err) {
+      setNeoError(err?.message || "Gagal login ke Neo CRM.");
+    } finally {
+      setTestingNeo(false);
+    }
+  }
+
+  function handleClearNeo() {
+    clearNeoCrmConfig(userId);
+    setNeoEmail("");
+    setNeoPassword("");
+    setNeoInfo({ email: "", password: "", cookie: "", ownerId: "", ownerName: "", dimDepart: "", dimDepartName: "" });
+    setNeoNotice("Akun Neo CRM dihapus.");
+    setNeoError("");
   }
 
   return (
@@ -214,6 +325,94 @@ export default function SettingsPage({
       </div>
 
       <div className="panel settings">
+        <div className="panelhead">
+          <div>
+            <h3>Akun Neo CRM (Chery Xiaoshouyi)</h3>
+            <p>
+              Masukkan akun Gmail dan password Neo CRM kamu untuk login otomatis saat cek &amp; input prospek ke Neo CRM.
+            </p>
+          </div>
+          <span className={`tag ${neoInfo?.cookie || neoInfo?.ownerId ? "good" : ""}`}>
+            {neoInfo?.cookie || neoInfo?.ownerId
+              ? `Terhubung: ${neoInfo.ownerName || neoInfo.email || "Aktif"}`
+              : "Belum Terhubung"}
+          </span>
+        </div>
+
+        {neoError && (
+          <div className="alert-box error">
+            <AlertTriangle size={18} style={{ flexShrink: 0 }} />
+            <span>{neoError}</span>
+          </div>
+        )}
+
+        {neoNotice && (
+          <div className="notice" style={{ alignItems: "center" }}>
+            <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <CheckCircle2 size={16} />
+              {neoNotice}
+            </span>
+            <button type="button" onClick={() => setNeoNotice("")}>×</button>
+          </div>
+        )}
+
+        <form onSubmit={handleSaveAndTestNeo}>
+          <div className="formgrid">
+            <div className="field">
+              <label>Email Neo CRM (Gmail)</label>
+              <input
+                type="email"
+                value={neoEmail}
+                onChange={(e) => setNeoEmail(e.target.value)}
+                placeholder="Contoh: ritasundari343@gmail.com"
+                required
+              />
+            </div>
+
+            <div className="field">
+              <label>Password Neo CRM</label>
+              <div className="password-wrap">
+                <input
+                  type={showNeoPassword ? "text" : "password"}
+                  value={neoPassword}
+                  onChange={(e) => setNeoPassword(e.target.value)}
+                  placeholder="Masukkan password Neo CRM"
+                  required
+                />
+                <button
+                  type="button"
+                  className="iconbtn"
+                  onClick={() => setShowNeoPassword((v) => !v)}
+                  title={showNeoPassword ? "Sembunyikan password" : "Lihat password"}
+                >
+                  {showNeoPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {neoInfo?.dimDepartName && (
+            <div style={{ fontSize: 12, color: "#475569", marginBottom: 10 }}>
+              Tim / Departemen: <b>{neoInfo.dimDepartName}</b>
+            </div>
+          )}
+
+          <div className="btn-row">
+            <button type="submit" className="primary" disabled={testingNeo}>
+              {testingNeo ? <PlugZap size={16} /> : <Save size={16} />}
+              {testingNeo ? "Menghubungkan ke Neo CRM..." : "Simpan & Tes Koneksi Neo CRM"}
+            </button>
+            {(neoEmail || neoPassword) && (
+              <button type="button" className="secondary" onClick={handleClearNeo}>
+                <Trash2 size={15} />
+                Hapus Akun Neo CRM
+              </button>
+            )}
+          </div>
+        </form>
+      </div>
+
+      <div className="panel settings">
         <h3>Preferensi Cetak Dokumen</h3>
         <p>Nilai bawaan saat membuat surat atau PDF.</p>
         <div className="settingrow">
@@ -243,6 +442,67 @@ export default function SettingsPage({
             />
           </div>
         )}
+      </div>
+
+      {/* Ganti Password Mandiri (Semua User) */}
+      <div className="panel settings">
+        <h3>Keamanan Akun &amp; Ganti Password</h3>
+        <p>
+          Semua pengguna dapat mengganti password login mereka secara mandiri di sini.
+        </p>
+
+        <form onSubmit={handleChangePassword} style={{ marginTop: 14 }}>
+          <div className="formgrid">
+            <div className="field">
+              <label>Password Baru (min. 6 karakter)</label>
+              <div style={{ position: "relative" }}>
+                <input
+                  type={showPwdForm ? "text" : "password"}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Masukkan password baru"
+                  autoComplete="new-password"
+                  style={{ paddingRight: 38 }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPwdForm((p) => !p)}
+                  style={{
+                    position: "absolute",
+                    right: 8,
+                    top: "50%",
+                    transform: "translateY(-50%)",
+                    border: 0,
+                    background: "none",
+                    cursor: "pointer",
+                    color: "#64748b",
+                    padding: 4,
+                  }}
+                  title={showPwdForm ? "Sembunyikan" : "Lihat"}
+                >
+                  {showPwdForm ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              </div>
+            </div>
+
+            <div className="field">
+              <label>Konfirmasi Password Baru</label>
+              <input
+                type={showPwdForm ? "text" : "password"}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Ulangi password baru"
+                autoComplete="new-password"
+              />
+            </div>
+          </div>
+
+          <div className="btn-row" style={{ marginTop: 8 }}>
+            <button type="submit" className="primary" disabled={savingPwd}>
+              <Lock size={15} /> {savingPwd ? "Menyimpan..." : "Simpan Password Baru"}
+            </button>
+          </div>
+        </form>
       </div>
 
       {isAdmin && (

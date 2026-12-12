@@ -8,3 +8,6 @@ Chery_Sales_Admin_v1_Source.zip
 .vercel
 
 dummy_preview/
+
+.vercel
+.env*.local

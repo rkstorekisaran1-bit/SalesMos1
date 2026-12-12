@@ -19,10 +19,15 @@ import {
   LogOut,
   UserCog,
   Activity,
+  Target,
+  BarChart3,
 } from "lucide-react";
 import { getCustomers, saveCustomer, deleteCustomer } from "./lib/storage.js";
 import UserManagement from "./UserManagement.jsx";
 import SpkPage from "./SpkPage.jsx";
+import ProspekPage from "./ProspekPage.jsx";
+import MonitoringPage from "./MonitoringPage.jsx";
+import SalesDashboard from "./SalesDashboard.jsx";
 import MosDocGeneratorPage from "./MosDocGeneratorPage.jsx";
 import CustomersPage from "./CustomersPage.jsx";
 import { extractSpkSummary } from "./lib/mosDocuments.js";
@@ -52,12 +57,10 @@ const empty = {
 const nav = [
   { id: "dashboard", label: "Dashboard", path: "/", icon: LayoutDashboard },
   { id: "spk", label: "Data SPK", path: "/data-spk", icon: ClipboardList },
+  { id: "prospek", label: "Data Prospek", path: "/data-prospek", icon: Target },
+  { id: "monitoring", label: "Aktivitas Sales", path: "/aktivitas-sales", icon: BarChart3 },
   { id: "mos-generator", label: "Generator Dokumen", path: "/generator-dokumen", icon: FilePlus2 },
   { id: "mos-history", label: "Dokumen Tergenerate", path: "/dokumen-tergenerate", icon: FileCheck2 },
-  { id: "team-activity", label: "Aktivitas Tim", path: "/aktivitas-tim", icon: Activity },
-  { id: "customers", label: "Data Pelanggan", path: "/data-pelanggan", icon: Users },
-  { id: "vehicles", label: "Data Kendaraan", path: "/data-kendaraan", icon: CarFront },
-  { id: "payments", label: "Pembayaran", path: "/pembayaran", icon: Wallet },
   { id: "users", label: "User Management", path: "/user-management", icon: UserCog },
   { id: "settings", label: "Pengaturan", path: "/pengaturan", icon: Settings },
 ];
@@ -66,7 +69,11 @@ function getPageFromPath(pathname, role) {
   const clean = (pathname || "/").replace(/\/+$/, "") || "/";
   const found = nav.find((n) => n.path === clean);
   if (!found) return "dashboard";
-  if ((found.id === "users" || found.id === "team-activity") && !["admin", "manager", "sales_manager"].includes(role)) {
+  const isMgr = ["admin", "manager", "sales_manager"].includes(role);
+  if (found.id === "users" && !isMgr) {
+    return "dashboard";
+  }
+  if (isMgr && ["prospek", "mos-generator", "mos-history"].includes(found.id)) {
     return "dashboard";
   }
   return found.id;
@@ -268,8 +275,12 @@ export default function App({ profile, session, onLogout, roleLabel: passedRoleL
     "Pengguna";
 
   const visibleNav = nav.filter((n) => {
-    if (n.id === "users" || n.id === "team-activity") {
-      return ["admin", "manager", "sales_manager"].includes(profile?.role);
+    const isMgr = ["admin", "manager", "sales_manager"].includes(profile?.role);
+    if (n.id === "users") {
+      return isMgr;
+    }
+    if (isMgr && ["prospek", "mos-generator", "mos-history"].includes(n.id)) {
+      return false;
     }
     return true;
   });
@@ -350,7 +361,42 @@ export default function App({ profile, session, onLogout, roleLabel: passedRoleL
             </div>
           )}
 
-          {page === "dashboard" && (
+          {page === "dashboard" && profile?.role === "sales" && (
+            <SalesDashboard
+              profile={profile}
+              userId={userId}
+              opStatus={opStatus}
+              spkData={spkData}
+              onNavigate={navigateTo}
+              onSelectSpkForDoc={(row) => {
+                setSelectedSpk(row);
+                const sum = extractSpkSummary(spkData.headers || [], row?.cells || []);
+                const spkCode = normalizeAmSpkCode(sum?.spkNo || "");
+                const matchedCust = spkCode
+                  ? customers.find(
+                      (c) =>
+                        normalizeAmSpkCode(c.vehicle?.spk_no || c.doc_fields?.spk_no || "") ===
+                        spkCode
+                    ) || null
+                  : null;
+                setSelectedCustomer(matchedCust);
+                setActiveCrmRecord(spkCode ? crmDataBySpk[spkCode] || null : null);
+                navigateTo("mos-generator");
+              }}
+            />
+          )}
+
+          {page === "dashboard" && ["admin", "manager", "sales_manager"].includes(profile?.role) && (
+            <TeamActivityPage
+              profile={profile}
+              userId={userId}
+              spkData={spkData}
+              onSpkLoaded={setSpkData}
+            />
+          )}
+
+          {page === "dashboard" &&
+            !["sales", "admin", "manager", "sales_manager"].includes(profile?.role) && (
             <>
               <div className="welcome">
                 <div>
@@ -361,6 +407,16 @@ export default function App({ profile, session, onLogout, roleLabel: passedRoleL
                   </p>
                 </div>
                 <div className="btn-row" style={{ marginTop: 0 }}>
+                  {["admin", "manager", "sales_manager"].includes(profile?.role) && (
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => navigateTo("team-activity")}
+                    >
+                      <Activity size={16} />
+                      Monitoring Tim
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="secondary"
@@ -468,6 +524,18 @@ export default function App({ profile, session, onLogout, roleLabel: passedRoleL
             />
           )}
 
+          {page === "prospek" && (
+            <ProspekPage
+              profile={profile}
+              session={session}
+              opStatus={opStatus}
+              onOpStatusChange={setOpStatus}
+              onGoToSettings={() => navigateTo("settings")}
+            />
+          )}
+
+          {page === "monitoring" && <MonitoringPage profile={profile} />}
+
           {page === "mos-generator" && (
             <MosDocGeneratorPage
               profile={profile}
@@ -510,7 +578,12 @@ export default function App({ profile, session, onLogout, roleLabel: passedRoleL
 
           {page === "team-activity" &&
             ["admin", "manager", "sales_manager"].includes(profile?.role) && (
-              <TeamActivityPage profile={profile} />
+              <TeamActivityPage
+                profile={profile}
+                userId={userId}
+                spkData={spkData}
+                onSpkLoaded={setSpkData}
+              />
             )}
 
           {page === "customers" && (

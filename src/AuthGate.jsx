@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { Eye, EyeOff } from "lucide-react";
 import { apiRequest, setCloudConfigured } from "./lib/apiClient.js";
 
 const roles = {
@@ -17,6 +18,7 @@ export default function AuthGate({ children }) {
   const [loginLoading, setLoginLoading] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -142,7 +144,38 @@ export default function AuthGate({ children }) {
               style={input}
             />
             <label>Password</label>
-            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Masukkan password" required style={input} />
+            <div style={{ position: "relative" }}>
+              <input
+                type={showPassword ? "text" : "password"}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Masukkan password"
+                autoComplete="current-password"
+                required
+                style={{ ...input, paddingRight: 44 }}
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? "Sembunyikan password" : "Lihat password"}
+                title={showPassword ? "Sembunyikan password" : "Lihat password"}
+                style={{
+                  position: "absolute",
+                  right: 10,
+                  top: "50%",
+                  transform: "translateY(-62%)",
+                  border: 0,
+                  background: "transparent",
+                  cursor: "pointer",
+                  color: "#64748b",
+                  padding: 4,
+                  display: "inline-flex",
+                  alignItems: "center",
+                }}
+              >
+                {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+              </button>
+            </div>
             <button type="submit" disabled={loginLoading} style={{ ...button, opacity: loginLoading ? 0.7 : 1 }}>
               {loginLoading ? "MEMPROSES..." : "MASUK"}
             </button>

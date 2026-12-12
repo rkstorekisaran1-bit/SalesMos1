@@ -275,9 +275,23 @@ export function extractSpkSummary(headers = [], cells = []) {
     return idx >= 0 ? String(cells[idx] || "").trim() : "";
   };
 
+  const rawSales = findCol(["tenaga penjual", "kode sales", "sales", "wiraniaga", "consultant"]);
+  const fallbackCode =
+    !rawSales && cells[7] && /^[A-Z0-9]{2,6}$/i.test(String(cells[7]).trim())
+      ? String(cells[7]).trim().toUpperCase()
+      : "";
+  const rawDate = findCol(["tgl. spk", "tgl spk", "tgl. so", "tgl so", "tgl"]);
+  const fallbackDate =
+    !rawDate && cells[1] && /^\d{2}-\d{2}-\d{4}$/.test(String(cells[1]).trim())
+      ? String(cells[1]).trim()
+      : !rawDate && cells[3] && /^\d{2}-\d{2}-\d{4}$/.test(String(cells[3]).trim())
+      ? String(cells[3]).trim()
+      : "";
+
   return {
     spkNo: findCol(["no. so", "no so", "no. spk", "no spk", "spk"]),
-    customerName: findCol(["nama pemesan", "pemesan", "nama pelanggan", "customer", "nama"]),
+    spkDate: rawDate || fallbackDate,
+    customerName: findCol(["nama pemesan", "pemesan", "nama pelanggan", "nama customer", "customer", "nama"]),
     vehicleType: findCol(["tipe", "model", "kendaraan"]),
     color: findCol(["warna", "color"]),
     year: findCol(["tahun", "year"]),
@@ -285,7 +299,8 @@ export function extractSpkSummary(headers = [], cells = []) {
     engineNo: findCol(["mesin", "engine"]),
     address: findCol(["alamat", "address"]),
     nik: findCol(["ktp", "nik"]),
-    salesName: findCol(["sales", "wiraniaga", "consultant"]),
+    salesName: rawSales || fallbackCode,
+    paymentMethod: findCol(["c/k", "cara bayar", "pembayaran", "payment"]),
   };
 }
 
